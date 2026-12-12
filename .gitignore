@@ -1,0 +1,30 @@
+# Rust / Tauri
+target/
+src-tauri/target/
+**/*.rs.bk
+*.pdb
+
+# Node / pnpm / Vite
+node_modules/
+dist/
+apps/*/dist/
+packages/*/dist/
+.vite/
+
+# Local secrets, databases & test audio
+.env
+.env.*
+!.env.example
+*.sqlite
+*.db
+*.db-wal
+*.db-shm
+local-audio-cache/
+.dev-data/
+
+# Visual QA screenshots (NEVER commit PNG binaries to Git)
+qa-screenshots/
+
+# OS & logs
+*.log
+.DS_Store

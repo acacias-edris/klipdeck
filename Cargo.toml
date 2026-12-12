@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/klipdeck-core",
+  "crates/klipdeck-audio",
+  "crates/klipdeck-server",
+  "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"

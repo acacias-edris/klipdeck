@@ -1,0 +1,21 @@
+# STRICT PRIVACY BOUNDARY: Tier 4 free API MUST NEVER read secrets, local audio, or QA PNGs
+.env
+.env.*
+!.env.example
+secrets/
+credentials/
+*.pem
+*.key
+*.sqlite
+*.db
+*.wav
+*.mp3
+*.ogg
+*.flac
+qa-screenshots/
+target/
+src-tauri/target/
+node_modules/
+dist/
+pnpm-lock.yaml
+Cargo.lock

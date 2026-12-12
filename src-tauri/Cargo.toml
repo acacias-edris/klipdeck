@@ -1,0 +1,23 @@
+[package]
+name = "klipdeck-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "klipdeck_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+klipdeck-core = { path = "../crates/klipdeck-core" }
+klipdeck-audio = { path = "../crates/klipdeck-audio" }
+klipdeck-server = { path = "../crates/klipdeck-server" }
+tauri = { version = "2.12", features = [] }
+tauri-plugin-global-shortcut = "2.4.1"
+tauri-plugin-store = "2.5.1"
+tauri-plugin-window-state = "2.5.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

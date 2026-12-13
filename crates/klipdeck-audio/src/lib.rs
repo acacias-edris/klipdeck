@@ -1,11 +1,11 @@
 //! Lock-free 48 kHz stereo DSP mixer graph and OS real-time audio backends for KlipDeck.
 
-use ebur128 as _;
-use klipdeck_core as _;
-use nnnoiseless as _;
-use ringbuf as _;
-use rubato as _;
-use symphonia as _;
+pub mod backend;
+pub mod clipper;
+pub mod decoder;
+pub mod denoise;
+pub mod mixer;
+
 use tracing as _;
 
 #[cfg(target_os = "linux")]

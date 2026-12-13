@@ -45,3 +45,17 @@ export type {
   PlayMode,
   ViewPreviewState,
 } from './types/ui';
+
+export type {
+  Board,
+  BoardProfile,
+  BusGainState,
+  BusId,
+  BusVuLevel,
+  ClientCommand,
+  PadBus,
+  PadRuntimeState,
+  ServerEvent,
+  SoundPad,
+  WatchdogState,
+} from './types/protocol';

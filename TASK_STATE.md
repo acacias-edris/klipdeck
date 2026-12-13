@@ -10,7 +10,7 @@
 
 ## Milestone Backlog & Dependencies
 - [x] **M0:** Phase 0 Workspace Scaffold, Linux PipeWire Dev Deps & `DESIGN_SYSTEM.md` `[merged]`
-- [ ] **M1:** Visual North Star (Tokens + Primitives + Desktop Deck + Mobile PWA Grid + `Ctrl+K` Fuzzy Search UI) — *Blocked by: M0* `[todo]`
+- [ ] **M1:** Visual North Star (Tokens + Primitives + Desktop Deck + Mobile PWA Grid + `Ctrl+K` Fuzzy Search UI) — *Blocked by: M0* `[review]`
 - [ ] **M2:** Locked Contracts (`protocol.rs`/`protocol.ts`), SQLite + Pure-Rust DSP Engine (5 ms de-click, smoothed atomics, 80 Hz HPF + 480-sample RNNoise FIFO + Gate, 64 KB header + disk-stream cache, 30s Clipper) — *Blocked by: M1* `[todo]`
 - [ ] **M3:** OS Audio Backends — Linux PipeWire & Windows WASAPI in Parallel Micro-`/swarm` (Watchdog >500 ms dummy-clock fallback, adaptive clock-drift resampling, BT HFP 16 kHz decoupling, Process Loopback) — *Blocked by: M2* `[todo]`
 - [ ] **M4:** Embedded Axum `0.8.9` Server, QR Auth, mDNS & USB ADB Reverse Fallback — *Blocked by: M2* `[todo]`

@@ -1,0 +1,102 @@
+### 1. Layout & Ergonomics
+
+* **[P0] Unverified `1440×900` and `390×844` viewport bounds:** Both screenshots were captured in a full desktop browser viewport rather than DevTools `1440×900` and `390×844` emulation. In `m1-mobile.png`, the header, 6 pad rows, `Touch Mixer` strip, and `PanicBar` total ~890px+ in height—on a true `390×844` screen (with mobile browser chrome), the `PanicBar` risks being pushed below the fold unless the pad grid is constrained inside an independent `100dvh` scroll region. On desktop (`m1-desktop-1440.png`), fixed short pad heights leave ~250px of dead vertical void under Row 4 while the Studio Mixer extends much lower.
+
+
+* **[P0] Unreachable, undersized `"Clip Last 10s"` CTA and top-bar controls on mobile:** `"Clip Last 10s"` sits in the top-right corner—the hardest zone for one-handed thumb reach—and renders as a ~28px-tall pill alongside sub-30px `ALL`/`SFX`/`AMB` filters and `OLED Dim: OFF` (`<44px` minimum touch height). Move `"Clip Last 10s"` into the bottom thumb dock above `PanicBar` and enlarge mobile filter/toggle targets.
+
+
+* **[P0] Undersized `PANIC STOP ALL` hit target:** `DESIGN_SYSTEM.md` requires an always-pinned red **PANIC STOP ALL** bar for `<0.5s` audio kill, but both views render a dark footer bar with a small red button isolated on the far right (~8% of bar width on desktop, ~35% on mobile), reducing blind-slap ergonomics.
+
+
+* **[P1] Cramped mobile gutters (`<10px`) and 1-pad orphan row:** Mobile pad gutters measure ~6–8px (visibly narrower than the `12px` pad corner radius), violating the `10px` minimum gutter spec. Placing 16 pads into a 3-column grid also creates an unbalanced 6th row with a single orphan pad (`Boss Phase Two Siren`).
+
+
+* **[P1] Hard-clipped bottom result in `Ctrl+K` search modal:** In `m1-desktop-search.png`, `Mission Failed Respect` (`F5 • -14.0 LUFS`) is sliced off at the bottom rounded border, truncating its metadata line with zero bottom padding.
+
+
+* **[P1] Cramped secondary touch/click controls:** Mobile `OPEN MIXER` is a tiny ~10–11px text label instead of a full-row drawer trigger (`>=44px` height), and desktop mixer `MUTE`/`SOLO` buttons are tightly stacked inside narrow strips.
+
+
+
+---
+
+### 2. Typography & Readability
+
+* **[P0] Contrast failures on dark surfaces (`#090B0E` / `#12161D`):** `KEY: ESC` in the desktop Panic Bar is nearly illegible dark gray on dark surface (fails WCAG AA 4.5:1). The `Fuzzy Search Pads...` placeholder, desktop subheader (`48 kHz Stereo • -14.0 LUFS Normalized • 64 KB Hot Header Cache`), pad hotkey badges (`F1`–`F12`, `Shift+1`–`Shift+4`), idle pad LUFS/tag footers, and VU meter dB labels (`-16.4 dB`, `-13.8 dB`, etc.) also render visibly dimmer than `--text-secondary` (`#8F9BAE`), indicating unintended opacity reduction or off-token grays.
+
+
+* **[P1] `PANIC STOP ALL` label contrast below WCAG AA normal text:** `#F3F6FA` on `--status-danger` (`#EF4444`) produces ~3.48:1 contrast (failing 4.5:1 for normal text `<18.66px` bold). Use `--bg-canvas` (`#090B0E`, ~5.26:1 contrast, matching `Pair Phone QR` and `Clip Last 10s`) or bump the label to `>=19px` bold.
+
+
+* **[P1] Cramped vertical spacing inside 2-line mobile pads:** Pad titles wrap to 2 lines without mid-word truncation, but the second title line (`Tactical Flashbang Ring`, `Lo-Fi Lobby Synth Bed`, `Crowd Gasp & Applause`, etc.) sits ~2–3px above the tiny (~9–10px) `-14.0 LUFS` / duration row, hurting glanceability at arm's length.
+
+
+* **[P1] Raw enum string leak in `Ctrl+K` search results:** Search rows display camelCase `OneShot` (`Gamer Discord • OneShot • fail, whiff, trombone`) instead of the design system's `1-SHOT` label.
+
+
+
+---
+
+### 3. Token & Craft Discipline
+
+* **[P0] Unstyled white native scrollbar inside `Ctrl+K` modal:** `m1-desktop-search.png` renders a bright white/light-gray default Chromium scrollbar along the right edge of the dark `--bg-elevated` modal, breaking the OLED token palette.
+
+
+* **[P0] Nested card-inside-card boxes in Studio Mixer:** Directly violates `DESIGN_SYSTEM.md` Section 6 (*"Never use ... nested card-inside-card boxes"*). The outer bordered `Studio Mixer` card nests 9 separate bordered sub-cards (4 fader strips + 1 Voice Monitor/Limiter callout + 4 VU meter cards); replace inner bordered boxes with `1px` structural hairlines or flat recessed tracks.
+
+
+* **[P1] Persistent non-black chrome on Mobile OLED canvas:** `DESIGN_SYSTEM.md` specifies `--bg-oled-pure` (`#000000`) for the mobile PWA canvas, but the outer backdrop (`#090B0E`), top control bars, and bottom `Touch Mixer` / `PanicBar` footers render in lit `--bg-surface` gray.
+
+
+* **[P1] State and telemetry contradictions in UI fixtures:** Both desktop and mobile Panic Bars display `3 ACTIVE VOICES` while only 2 pads (`Vine Boom Impact` and `Lo-Fi Lobby Synth Bed`) show active playing states. On desktop, `Voice Monitor: MUTED BY DEFAULT (Anti-Feedback)` contradicts the `MONITOR` fader sitting at `-6.0 dB` with an unlit `MUTE` button.
+
+
+* **[P1] Off-token fills, bus ordering, and meter misalignment:** Active playing pads use ad-hoc tinted gradient washes absent from `tokens.css` (which defines `--bg-elevated` + `--accent-primary` ring); `MIC` and `SFX` faders both share `--accent-primary` (`#00D4A6`) while `MONITOR` uses an undefined light-gray/white fill; desktop bus filter pills appear out of order (`Bus 3 • SFX` before `Bus 2 • Ambience`); and the mono `BUS 1 • MIC (RNNOISE)` VU bar omits a channel label, shifting its left edge out of alignment with the `L`/`R` stereo meters below it.
+
+
+* **[P1] Idle progress-ring visual clutter:** Rendering empty circular ring tracks on all 14 idle pads adds unnecessary visual noise—particularly on compact mobile pads—when progress rings should appear only on actively playing pads.
+
+I'll pull up `DESIGN_SYSTEM.md` from your klipdeck space and look closely at the screenshots.
+
+I'll measure pixels and sample colors directly from the screenshots.
+
+I found 2 P0 and 10 P1 defects. Colors were sampled from pixels and sizes measured from the captures. Each item cites the matching rule in DESIGN_SYSTEM.md.
+
+**First, the captures aren't the sizes they're labeled as.** All three are 1920×1047 browser windows. The "mobile" view is a 480×966px column inside a desktop window, not a 390×844 phone screen. So the mobile measurements below are at 480px wide. Re-capture both views at true 1440×900 and 390×844 before signing off.
+
+## 1. Layout & Ergonomics
+
+| Sev | Defect | Evidence | Fix |
+|---|---|---|---|
+| **P0** | **You can't reach Panic Stop while the Ctrl+K search is open.** The overlay dims the button to 1.44:1 contrast. Esc is both the Panic hotkey (footer says `KEY: ESC`) and the search's close key (`ESC` badge). So Esc either closes the search without stopping audio, or stops audio when you only meant to close it. This breaks the "always-pinned, kill audio in under 0.5 seconds" rule. | Search screenshot, bottom right | Keep the footer above the overlay. Give Panic its own hotkey that doesn't clash with closing the search. |
+| **P0** | **The captures are invalid for review.** See the note above. | All three screenshots | Re-capture at the real viewport sizes |
+| P1 | **The mobile Panic button is smaller than a pad.** It measures 143×48px, below the 72px pad minimum. It sits only at bottom right, so it's hard to reach with the left thumb. The spec calls for a pinned *bar*. | Mobile, bottom right | Make it a full-width bar at least 72px tall |
+| P1 | **Mobile pads aren't square.** They measure 145×92px (about 1.6:1). The spec says "square/chunky." | Every mobile pad | Lock the pads to a square shape |
+| P1 | **Other mobile controls are small.** `OLED Dim` is 32px tall. The ALL/SFX/AMB chips and profile tabs are 36px. `OPEN MIXER` is bare text with no visible tap area. This goes against "large thumb-friendly tap targets." | Mobile header and Touch Mixer bar | Make them at least 44px, and give `OPEN MIXER` a button outline |
+
+## 2. Typography & Readability
+
+| Sev | Defect | Evidence | Fix |
+|---|---|---|---|
+| P1 | **The PANIC STOP ALL label fails contrast at 3.47:1.** White (`#F3F6FA`) on red (`#EF4444`) is below the 4.5:1 minimum for 14px bold text. Same on both views. | Desktop and mobile | Use `#090B0E` text (5.24:1) or `#000000` (5.58:1) |
+| P1 | **The mixer dB readouts will jump sideways.** They're centered and have no space reserved for the minus sign. `0.0 dB` is one character shorter than `-8.5 dB`, so the text shifts whenever a value crosses 0. Fixed-width digits alone don't stop this. A still image can't confirm the tabular-number setting itself. | MIC strip vs AMBIENCE, SFX and MONITOR | Right-align the readouts, or always reserve a sign slot (±) |
+
+## 3. Token & Craft Discipline
+
+| Sev | Defect | Evidence | Fix |
+|---|---|---|---|
+| P1 | **The search list has a default light browser scrollbar.** It's `#FCFCFC` with an `#8B8B8B` thumb, not a palette color, and it's the brightest thing on screen. | Right edge of the search box | Style it with `scrollbar-color: var(--border-default) var(--bg-elevated)` |
+| P1 | **Playing feedback is missing for one voice.** The footer says `3 ACTIVE VOICES`, but only 2 pads show a progress ring (Vine Boom Impact and Lo-Fi Lobby Synth Bed), on both views. Either one voice has no visual feedback or the count is wrong. | Pixel scan of all 16 pads | Every active voice should show a ring, and the count should match |
+| P1 | **Mixer boxes are nested inside each other.** The Studio Mixer panel holds bordered channel strips, which hold bordered MUTE/SOLO buttons. The panel also holds a bordered Voice Monitor box and 4 bordered bus meters. The spec says no card-inside-card. | Right-hand mixer panel | Separate strips with hairline dividers instead of their own borders |
+| P1 | **Idle progress rings are nearly invisible.** The ring color `#252E3D` on `#12161D` is 1.33:1, below the 3:1 minimum for UI elements. | Every idle pad | Use `--text-secondary` at reduced opacity, or a stronger stroke |
+| P1 | **No hover state on desktop.** The pointer is over "Crowd Gasp & Applause" but the pad stays `#12161D`. The spec says hovered pads use `--bg-elevated` (`#1B222C`). | Desktop, row 4, column 3 | Add the `:hover` style |
+| P1 (verify) | **The playing-pad backgrounds aren't palette colors.** They're `#0F3130` and `#172D3C`, which look like the accent and ambience colors at about 14% opacity over the pad color. It's only a defect if those hex values are hard-coded. The rules ban made-up hex colors and allow only the shared color variables. | Vine Boom and Lo-Fi pads | Build them from the variables with `color-mix()` |
+
+**No defects found for the rest of your checklist:**
+- **Overlaps:** none.
+- **Gutters:** mobile is exactly 10px, desktop grid 13px, grid-to-mixer 24px.
+- **Mobile pad height:** 92px, above the 72px minimum.
+- **Truncation:** none; mobile titles wrap to 2 lines.
+- **Contrast against `#090B0E` and `#000000`:** secondary text measures 7.01:1 and 7.47:1. Text on the playing-pad backgrounds is at least 4.97:1.
+- **Mode pills:** present on all 16 pads.

@@ -1,0 +1,242 @@
+.strip {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 6px;
+  background-color: var(--bg-surface);
+  min-width: 68px;
+  flex: 1;
+}
+
+.compact {
+  padding: 8px 4px;
+  gap: 6px;
+}
+
+.label {
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.readout {
+  min-width: 7ch;
+  text-align: right;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.readoutMuted {
+  color: var(--text-secondary);
+}
+
+.faderMeterRow {
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  gap: 4px;
+  flex: 1;
+  width: 100%;
+  min-height: 220px;
+  padding: 6px 0;
+}
+
+.compact .faderMeterRow {
+  min-height: 124px;
+}
+
+.scaleColumn {
+  position: relative;
+  width: 20px;
+  margin: 8px 0;
+}
+
+.compact .scaleColumn {
+  display: none;
+}
+
+.scaleTick {
+  position: absolute;
+  right: 2px;
+  transform: translateY(50%);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.trackArea {
+  position: relative;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  width: 40px;
+  height: 100%;
+  padding: 8px 0;
+  cursor: ns-resize;
+  touch-action: none;
+  border-radius: var(--radius-sm);
+}
+
+.trackArea:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+.trackRail {
+  position: relative;
+  width: 6px;
+  height: 100%;
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-default);
+}
+
+.railNotch {
+  position: absolute;
+  left: -8px;
+  right: -8px;
+  height: 1px;
+  background-color: var(--border-default);
+  pointer-events: none;
+}
+
+.railNotchZero {
+  left: -10px;
+  right: -10px;
+  background-color: var(--text-secondary);
+}
+
+.trackFill {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  border-radius: var(--radius-sm);
+}
+
+.fillPrimary {
+  background-color: var(--accent-primary);
+}
+
+.fillAmbience {
+  background-color: var(--bus-ambience);
+}
+
+.fillSuccess {
+  background-color: var(--status-success);
+}
+
+.fillNeutral {
+  background-color: var(--text-secondary);
+}
+
+.fillMuted {
+  background-color: var(--text-secondary);
+  opacity: 0.35;
+}
+
+.thumbSlideWrap {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  will-change: transform;
+  transition: transform var(--dur-fader-slide, 200ms) var(--ease-tactile, cubic-bezier(0.2, 0, 0, 1));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .thumbSlideWrap,
+  .toggleBtn {
+    transition: none;
+  }
+  .toggleBtn:active {
+    transform: none;
+  }
+}
+
+.thumb {
+  position: absolute;
+  left: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 18px;
+  transform: translate(-50%, 50%);
+  border-radius: 4px;
+  border: 1px solid var(--border-default);
+  background: linear-gradient(180deg, var(--bg-elevated) 0%, var(--bg-surface) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 2px 4px rgba(0, 0, 0, 0.5);
+  pointer-events: none;
+}
+
+.thumbGrip {
+  width: 22px;
+  height: 2px;
+  border-radius: 1px;
+  background-color: var(--text-primary);
+}
+
+.inlineMeter {
+  display: flex;
+  align-items: stretch;
+  padding: 4px 0;
+}
+
+.actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+
+.toggleBtn {
+  width: 100%;
+  min-height: 32px;
+  padding: 4px 6px;
+  border-radius: var(--radius-sm);
+  border: none;
+  background-color: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: transform 90ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.compact .toggleBtn {
+  min-height: 44px;
+  font-size: 11px;
+}
+
+.toggleBtn:active {
+  transform: scale(0.97);
+}
+
+.toggleBtn:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+.muteActive {
+  background-color: var(--status-warning);
+  color: var(--bg-oled-pure);
+}
+
+.soloActive {
+  background-color: var(--text-primary);
+  color: var(--bg-oled-pure);
+}

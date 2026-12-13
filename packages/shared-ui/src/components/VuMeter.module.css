@@ -1,0 +1,144 @@
+.meter {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 0;
+  border-top: 1px solid var(--border-default);
+}
+
+.meter:first-child {
+  border-top: none;
+  padding-top: 0;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.label {
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
+.readoutRow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.clipBadge {
+  padding: 1px 4px;
+  border-radius: var(--radius-sm);
+  background-color: var(--status-danger);
+  color: var(--bg-oled-pure);
+  font-family: var(--font-ui);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+}
+
+.peakDb {
+  min-width: 7ch;
+  text-align: right;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.peakClip {
+  color: var(--status-danger);
+}
+
+.channels {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.segmentRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.channelTag {
+  width: 12px;
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 10px;
+  font-weight: 600;
+  text-align: center;
+}
+
+.segments {
+  display: grid;
+  grid-template-columns: repeat(14, minmax(0, 1fr));
+  gap: 2px;
+  flex: 1;
+}
+
+.segment {
+  height: 7px;
+  border-radius: 2px;
+  will-change: opacity;
+}
+
+.verticalMeter {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  height: 100%;
+  min-width: 16px;
+}
+
+.verticalColumns {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  flex: 1;
+  width: 100%;
+  justify-content: center;
+}
+
+.verticalCol {
+  display: grid;
+  grid-template-rows: repeat(14, minmax(0, 1fr));
+  gap: 2px;
+  width: 5px;
+  height: 100%;
+}
+
+.vSegment {
+  width: 100%;
+  border-radius: 1px;
+  will-change: opacity;
+}
+
+.vPeakReadout {
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.segSafe {
+  background-color: var(--status-success);
+}
+
+.segWarn {
+  background-color: var(--status-warning);
+}
+
+.segClip {
+  background-color: var(--status-danger);
+}

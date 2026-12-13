@@ -32,7 +32,7 @@
    - The QR Phone PWA (LAN + USB `adb reverse`) is the primary trigger surface (immune to Windows UIPI Admin-game hotkey blackouts and Linux Wayland X11-hook isolation).
    - Auto Push-to-Talk (`SendInput` / OS key injection) MUST be **opt-in per profile** with a visible warning for strict kernel anti-cheat titles (Riot Vanguard, Faceit, EAC, BattlEye). Never hook or inject into game processes.
 6. **Axum 0.8 Route Syntax:** Always use brace parameters (`/{id}`), NEVER legacy `/:id`.
-7. **Design System Lock:** Never invent ad-hoc hex colors, arbitrary border radii, or inline style hacks. Use only semantic CSS variables from `packages/shared-ui/src/styles/tokens.css`.
+7. **Design System Lock:** Never invent ad-hoc hex colors, arbitrary border radii, or inline style hacks. Use only semantic CSS variables from `packages/shared-ui/src/styles/tokens.css`. Installed UI skills (`emil-design-eng`, `impeccable`, `web-design-guidelines`, `react-best-practices`) guide motion, accessibility, and refinement, but `DESIGN_SYSTEM.md` and `packages/shared-ui/src/styles/tokens.css` always take precedence on colors, fonts, radii, and CSS Modules.
 8. **Strict File Ownership (`/swarm` & `/run-workflow`):** Edit ONLY files listed under your `owns:` scope in `CURRENT_TASK.md`. Never modify files under `MUST NOT touch:` or locked contract files (`protocol.rs`, `protocol.ts`, `tokens.css`). If a contract gap blocks you, post `[blocked]` and wait.
 9. **No Mock Leaks:** Dummy soundboard data lives strictly inside `apps/desktop/src/mocks/` or test fixtures — never hardcode mock pads into production store/socket paths.
 10. **Deterministic Verification Gate:** Before marking any task `[review]` or complete, run and pass:

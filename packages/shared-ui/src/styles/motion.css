@@ -1,0 +1,10 @@
+:root {
+  --ease-tactile: cubic-bezier(0.2, 0, 0, 1);
+  --dur-press: 90ms;
+  --dur-hit: 120ms;
+  --dur-overlay: 120ms;
+  --dur-panic-fade: 150ms;
+  --dur-fader-slide: 200ms;
+  --meter-release: 300ms;
+  --meter-peak-hold: 1000ms;
+}

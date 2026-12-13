@@ -13,6 +13,11 @@
   --status-success: #22c55e;
   --status-warning: #f59e0b;
   --status-danger: #ef4444;
+  --cat-stinger: #f59e0b;
+  --cat-reaction: #00d4a6;
+  --cat-ambience: #38bdf8;
+  --cat-combat: #fb923c;
+  --cat-utility: #94a3b8;
   --radius-sm: 6px;
   --radius-md: 12px;
   --radius-lg: 16px;

@@ -10,7 +10,7 @@
   justify-content: center;
   padding: 24px 16px;
   overscroll-behavior: contain;
-  background-color: color-mix(in srgb, var(--bg-oled-pure) 82%, transparent);
+  background-color: var(--overlay-scrim);
 }
 
 .modal {
@@ -24,9 +24,48 @@
   overscroll-behavior: contain;
   padding: 24px;
   border-radius: var(--radius-lg);
-  border: 1px solid var(--border-default);
-  background-color: var(--bg-elevated);
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--text-primary) 6%, transparent);
+  border: 1px solid var(--border-glass-specular);
+  background-color: var(--bg-glass-modal);
+  backdrop-filter: blur(var(--glass-blur));
+  box-shadow: inset 0 1px 0 var(--bevel-top);
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: thin;
+  animation: modalSpringEnter var(--dur-overlay-enter, 240ms)
+    var(--ease-spatial-spring, cubic-bezier(0.16, 1, 0.3, 1)) both;
+}
+
+@keyframes modalSpringEnter {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .modal {
+    animation: none;
+  }
+}
+
+.modal::-webkit-scrollbar {
+  width: 8px;
+}
+
+.modal::-webkit-scrollbar-track {
+  background-color: var(--scrollbar-track);
+}
+
+.modal::-webkit-scrollbar-thumb {
+  border-radius: var(--radius-sm);
+  background-color: var(--scrollbar-thumb);
+}
+
+.modal::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
 }
 
 .header {
@@ -49,16 +88,17 @@
   margin: 0;
   color: var(--text-primary);
   font-family: var(--font-ui);
-  font-size: 17px;
-  font-weight: 700;
+  font-size: var(--text-lg);
+  font-weight: var(--weight-bold);
+  line-height: var(--leading-tight);
 }
 
 .subtitle {
   margin: 0;
   color: var(--text-secondary);
   font-family: var(--font-ui);
-  font-size: 13px;
-  line-height: 1.5;
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
   max-width: 66ch;
 }
 
@@ -68,14 +108,15 @@
   gap: 6px;
   padding: 3px 10px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-default);
-  background-color: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-track);
   color: var(--text-secondary);
   font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: 0.04em;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-bold);
+  font-variant-numeric: var(--font-num-tabular);
+  line-height: var(--leading-tight);
+  letter-spacing: var(--tracking-caps);
 }
 
 .statusHealthy {
@@ -118,12 +159,11 @@
   background-color: var(--bg-surface);
   color: var(--text-primary);
   font-family: var(--font-ui);
-  font-size: 12px;
-  font-weight: 600;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
   cursor: pointer;
   flex-shrink: 0;
-  transition: transform var(--dur-press, 90ms) var(--ease-tactile, cubic-bezier(0.2, 0, 0, 1)),
-    border-color 140ms ease;
+  transition: transform var(--dur-press, 90ms) var(--ease-tactile, cubic-bezier(0.2, 0, 0, 1));
 }
 
 .closeBtn:active {
@@ -150,17 +190,16 @@
   min-height: 44px;
   padding: 8px 12px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-default);
-  background-color: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-track);
   color: var(--text-secondary);
   font-family: var(--font-ui);
-  font-size: 12px;
-  font-weight: 600;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
   text-align: left;
   cursor: pointer;
-  transition: transform var(--dur-press, 90ms) var(--ease-tactile, cubic-bezier(0.2, 0, 0, 1)),
-    border-color 140ms ease,
-    background-color 140ms ease;
+  transition: transform var(--dur-press, 90ms) var(--ease-tactile, cubic-bezier(0.2, 0, 0, 1));
 }
 
 .stepTab:active {
@@ -188,32 +227,31 @@
   height: 22px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-default);
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-surface);
   color: var(--text-secondary);
   font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-bold);
+  font-variant-numeric: var(--font-num-tabular);
   flex-shrink: 0;
 }
 
 .stepTabActive .stepNum {
   border-color: var(--accent-primary);
   background-color: var(--accent-primary);
-  color: var(--bg-oled-pure);
+  color: var(--on-accent);
 }
 
 .stepTabLabel {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  word-break: normal;
+  overflow-wrap: break-word;
 }
 
 .stepMeta {
   font-family: var(--font-mono);
-  font-size: 10px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-bold);
+  font-variant-numeric: var(--font-num-tabular);
   flex-shrink: 0;
 }
 
@@ -235,7 +273,7 @@
   gap: 14px;
   padding: 20px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-hairline);
   background-color: var(--bg-surface);
 }
 
@@ -248,15 +286,15 @@
 .loadingTitle {
   color: var(--text-primary);
   font-family: var(--font-ui);
-  font-size: 14px;
-  font-weight: 700;
+  font-size: var(--text-base);
+  font-weight: var(--weight-bold);
 }
 
 .loadingSub {
   color: var(--text-secondary);
   font-family: var(--font-ui);
-  font-size: 12px;
-  line-height: 1.45;
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
 }
 
 .skeletonList {
@@ -268,8 +306,8 @@
 .skeletonRow {
   height: 44px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-default);
-  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-track);
   opacity: 0.72;
   animation: skeletonPulse 1.4s ease-in-out infinite;
 }
@@ -299,16 +337,16 @@
   margin: 0;
   color: var(--text-primary);
   font-family: var(--font-ui);
-  font-size: 15px;
-  font-weight: 700;
+  font-size: var(--text-base);
+  font-weight: var(--weight-bold);
 }
 
 .emptyCopy {
   margin: 0;
   color: var(--text-secondary);
   font-family: var(--font-ui);
-  font-size: 13px;
-  line-height: 1.5;
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
   max-width: 64ch;
 }
 
@@ -329,16 +367,16 @@
   gap: 8px;
   color: var(--status-danger);
   font-family: var(--font-ui);
-  font-size: 13px;
-  font-weight: 700;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-bold);
 }
 
 .errorCopy {
   margin: 0;
   color: var(--text-primary);
   font-family: var(--font-ui);
-  font-size: 13px;
-  line-height: 1.45;
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
 }
 
 .retryBtn {
@@ -347,10 +385,10 @@
   border-radius: var(--radius-sm);
   border: 1px solid var(--status-danger);
   background-color: var(--status-danger);
-  color: var(--bg-oled-pure);
+  color: var(--on-danger);
   font-family: var(--font-ui);
-  font-size: 12px;
-  font-weight: 700;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-bold);
   cursor: pointer;
   transition: transform var(--dur-press, 90ms) var(--ease-tactile, cubic-bezier(0.2, 0, 0, 1));
 }
@@ -365,13 +403,12 @@
   border-radius: var(--radius-sm);
   border: 1px solid var(--accent-primary);
   background-color: var(--accent-primary);
-  color: var(--bg-oled-pure);
+  color: var(--on-accent);
   font-family: var(--font-ui);
-  font-size: 13px;
-  font-weight: 700;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-bold);
   cursor: pointer;
-  transition: transform var(--dur-press, 90ms) var(--ease-tactile, cubic-bezier(0.2, 0, 0, 1)),
-    background-color 140ms ease;
+  transition: transform var(--dur-press, 90ms) var(--ease-tactile, cubic-bezier(0.2, 0, 0, 1));
 }
 
 .primaryBtn:active:not(:disabled) {
@@ -393,11 +430,10 @@
   background-color: var(--bg-surface);
   color: var(--text-primary);
   font-family: var(--font-ui);
-  font-size: 13px;
-  font-weight: 600;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
   cursor: pointer;
-  transition: transform var(--dur-press, 90ms) var(--ease-tactile, cubic-bezier(0.2, 0, 0, 1)),
-    border-color 140ms ease;
+  transition: transform var(--dur-press, 90ms) var(--ease-tactile, cubic-bezier(0.2, 0, 0, 1));
 }
 
 .secondaryBtn:active:not(:disabled) {
@@ -426,16 +462,16 @@
   gap: 8px;
   color: var(--status-danger);
   font-family: var(--font-ui);
-  font-size: 14px;
-  font-weight: 700;
+  font-size: var(--text-base);
+  font-weight: var(--weight-bold);
 }
 
 .silentZeroCopy {
   margin: 0;
   color: var(--text-primary);
   font-family: var(--font-ui);
-  font-size: 13px;
-  line-height: 1.5;
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
 }
 
 .silentZeroActions {
@@ -471,16 +507,16 @@
 .okTitle {
   color: var(--text-primary);
   font-family: var(--font-ui);
-  font-size: 13px;
-  font-weight: 700;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-bold);
 }
 
 .okCopy {
   margin: 0;
   color: var(--text-secondary);
   font-family: var(--font-ui);
-  font-size: 12px;
-  line-height: 1.45;
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
 }
 
 .diagGrid {
@@ -501,7 +537,7 @@
   gap: 8px;
   padding: 14px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-hairline);
   background-color: var(--bg-surface);
 }
 
@@ -525,20 +561,20 @@
 .diagTitle {
   color: var(--text-primary);
   font-family: var(--font-ui);
-  font-size: 13px;
-  font-weight: 700;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-bold);
 }
 
 .diagPill {
   padding: 2px 8px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-default);
-  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-track);
   color: var(--text-secondary);
   font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-bold);
+  font-variant-numeric: var(--font-num-tabular);
   white-space: nowrap;
 }
 
@@ -560,8 +596,8 @@
 .diagValue {
   color: var(--text-primary);
   font-family: var(--font-mono);
-  font-size: 12px;
-  font-weight: 600;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
   word-break: break-word;
 }
 
@@ -569,8 +605,8 @@
   margin: 0;
   color: var(--text-secondary);
   font-family: var(--font-ui);
-  font-size: 12px;
-  line-height: 1.5;
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
 }
 
 .remediationBox {
@@ -579,7 +615,7 @@
   gap: 8px;
   padding: 14px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-hairline);
   background-color: var(--bg-surface);
 }
 
@@ -587,8 +623,8 @@
   margin: 0;
   color: var(--text-primary);
   font-family: var(--font-ui);
-  font-size: 13px;
-  font-weight: 700;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-bold);
 }
 
 .remediationList {
@@ -599,8 +635,8 @@
   gap: 6px;
   color: var(--text-secondary);
   font-family: var(--font-ui);
-  font-size: 12px;
-  line-height: 1.5;
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
 }
 
 .loopbackHeader {
@@ -611,7 +647,7 @@
   gap: 12px;
   padding: 14px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-hairline);
   background-color: var(--bg-surface);
 }
 
@@ -620,6 +656,7 @@
   flex-direction: column;
   gap: 4px;
   min-width: 0;
+  flex: 1;
 }
 
 .telemetryRow {
@@ -640,23 +677,23 @@
   gap: 4px;
   padding: 10px 12px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-default);
-  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-track);
 }
 
 .telemetryLabel {
   color: var(--text-secondary);
   font-family: var(--font-ui);
-  font-size: 11px;
-  font-weight: 600;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
 }
 
 .telemetryValue {
   color: var(--text-primary);
   font-family: var(--font-mono);
-  font-size: 13px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-bold);
+  font-variant-numeric: var(--font-num-tabular);
 }
 
 .telemetryOk {
@@ -678,9 +715,9 @@
 .checklistCount {
   color: var(--accent-primary);
   font-family: var(--font-mono);
-  font-size: 12px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-bold);
+  font-variant-numeric: var(--font-num-tabular);
 }
 
 .checklist {
@@ -695,10 +732,9 @@
   gap: 12px;
   padding: 12px 14px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-hairline);
   background-color: var(--bg-surface);
   cursor: pointer;
-  transition: border-color 140ms ease, background-color 140ms ease;
 }
 
 .checklistItemDone {
@@ -734,27 +770,27 @@
 .checklistTitle {
   color: var(--text-primary);
   font-family: var(--font-ui);
-  font-size: 13px;
-  font-weight: 700;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-bold);
 }
 
 .recommendedPill {
   padding: 2px 8px;
   border-radius: var(--radius-sm);
   border: 1px solid color-mix(in srgb, var(--bus-ambience) 50%, var(--border-default));
-  background-color: color-mix(in srgb, var(--bus-ambience) 10%, var(--bg-canvas));
+  background-color: color-mix(in srgb, var(--bus-ambience) 10%, var(--bg-track));
   color: var(--bus-ambience);
   font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 700;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-bold);
 }
 
 .checklistWhy {
   margin: 0;
   color: var(--text-secondary);
   font-family: var(--font-ui);
-  font-size: 12px;
-  line-height: 1.5;
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
 }
 
 .footer {
@@ -764,7 +800,7 @@
   justify-content: space-between;
   gap: 12px;
   padding-top: 8px;
-  border-top: 1px solid var(--border-default);
+  border-top: 1px solid var(--border-hairline);
 }
 
 .footerGroup {
@@ -792,7 +828,7 @@
 .secondaryBtn:focus-visible,
 .retryBtn:focus-visible,
 .checklistCheckbox:focus-visible {
-  outline: 2px solid var(--accent-primary);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
 
@@ -801,8 +837,7 @@
   .stepTab,
   .primaryBtn,
   .secondaryBtn,
-  .retryBtn,
-  .checklistItem {
+  .retryBtn {
     transition: none;
   }
   .closeBtn:active,

@@ -34,7 +34,7 @@ export const ViewStateBanner = memo(function ViewStateBanner({
         <div className={styles.loadingHeader}>
           <span className={styles.loadingTitle}>{title ?? 'Syncing 48 kHz Deck Cache…'}</span>
           <span className={styles.loadingSub}>
-            {description ?? 'Decoding 64 KB PCM headers for 0 ms pad triggers'}
+            {description ?? 'Decoding 64 KB headers for 0 ms pad triggers'}
           </span>
         </div>
         <div className={`${styles.skeletonGrid} ${compact ? styles.skeletonCompact : ''}`}>
@@ -66,16 +66,14 @@ export const ViewStateBanner = memo(function ViewStateBanner({
 
       <h2 className={styles.title}>
         {title ??
-          (isError
-            ? 'PipeWire Virtual Mic Endpoint Stalled'
-            : 'Drop Audio Clips or Import a .klipdeck Pack')}
+          (isError ? 'Audio Routing Stalled' : 'Drop Audio Clips or a .klipdeck Pack')}
       </h2>
 
       <p className={styles.description}>
         {description ??
           (isError
-            ? 'Audio callback heartbeat exceeded 500 ms. KlipDeck switched to a silent clock so controls stay responsive. Check PipeWire / VB-Cable routing or retry device bind.'
-            : 'Drag WAV, MP3, OGG, or FLAC clips onto this board. KlipDeck normalizes each pad to -14.0 LUFS and caches only the first 64 KB in RAM.')}
+            ? 'The audio callback stalled over 500 ms. Playback switched to a silent clock. Check PipeWire or VB-Cable routing and rebind devices.'
+            : 'Drop WAV, MP3, OGG, or FLAC clips onto this board. Clips normalize to -14.0 LUFS and cache only 64 KB headers in RAM.')}
       </p>
 
       <div className={styles.actions}>

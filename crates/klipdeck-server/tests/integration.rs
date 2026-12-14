@@ -727,3 +727,211 @@ async fn test_ws_heartbeat_cleans_up_stale_client() {
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&upload_dir);
 }
+
+#[tokio::test]
+async fn test_ws_bus_mute_commands_silence_target_bus_and_broadcast_state_sync() {
+    let upload_dir = temp_upload_dir("bus_mute");
+    let (mut mixer, mixer_ctrl) = AudioMixer::new_pair();
+    mixer.set_denoiser_enabled(false);
+
+    let mut handle = start_test_server(ServerConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        enable_mdns: false,
+        upload_dir: upload_dir.clone(),
+        mixer_cmd_prod: Some(mixer_ctrl.cmd_tx),
+        mixer_telemetry: Some(Arc::clone(&mixer_ctrl.telemetry)),
+        ..ServerConfig::default()
+    })
+    .await;
+
+    let pcm: Arc<[f32]> = Arc::from(vec![0.4_f32; 48_000 * 2]);
+    handle.register_pad_voice(RegisteredPadVoice {
+        pad_id: "pad-sfx".to_string(),
+        choke_group: None,
+        bus: PadBus::Sfx,
+        mode: PlayMode::Loop,
+        gain_linear: 1.0,
+        header_interleaved: pcm,
+        loop_start_frame: None,
+        loop_end_frame: None,
+    });
+
+    let mut cmd_rx = handle
+        .take_command_receiver()
+        .expect("command receiver available");
+
+    let ws_url = format!(
+        "ws://127.0.0.1:{}/ws?token={}",
+        handle.port(),
+        handle.session_token()
+    );
+    let (mut ws_android, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .expect("android ws connect");
+    let (mut ws_peer, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .expect("peer ws connect");
+
+    async fn read_until_state_sync(
+        stream: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> ServerEvent {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(Ok(WsMessage::Text(txt))) = stream.next().await {
+                    if let Ok(evt) = serde_json::from_str::<ServerEvent>(txt.as_str()) {
+                        if matches!(evt, ServerEvent::StateSync { .. }) {
+                            return evt;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for StateSync")
+    }
+
+    // Drain initial StateSync on both clients.
+    let _ = read_until_state_sync(&mut ws_android).await;
+    let _ = read_until_state_sync(&mut ws_peer).await;
+
+    // Trigger SFX loop so it produces audio on both virtual mic & monitor.
+    let trig = ClientCommand::TriggerPad {
+        pad_id: "pad-sfx".to_string(),
+    };
+    ws_android
+        .send(WsMessage::Text(
+            serde_json::to_string(&trig).expect("json").into(),
+        ))
+        .await
+        .expect("send trig");
+    let _ = cmd_rx.recv().await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    let mic_silence = vec![0.0_f32; 480 * 2];
+    let mut vmic_out = vec![0.0_f32; 480 * 2];
+    let mut mon_out = vec![0.0_f32; 480 * 2];
+    mixer.process_block(&mic_silence, &mut vmic_out, &mut mon_out);
+    assert!(
+        vmic_out.iter().any(|&s| s.abs() > 0.1),
+        "expected active SFX audio before mute"
+    );
+
+    // 1. Android sends SetBusGain to mute SFX while preserving -3.5 dB.
+    let mute_sfx = ClientCommand::SetBusGain {
+        bus: BusId::Sfx,
+        gain_db: -3.5,
+        muted: true,
+    };
+    ws_android
+        .send(WsMessage::Text(
+            serde_json::to_string(&mute_sfx).expect("json").into(),
+        ))
+        .await
+        .expect("send mute sfx");
+
+    let recv_cmd = tokio::time::timeout(Duration::from_secs(2), cmd_rx.recv())
+        .await
+        .expect("timely cmd recv")
+        .expect("cmd");
+    assert_eq!(recv_cmd, mute_sfx);
+
+    // Both clients must receive StateSync reflecting SFX muted: true & gain_db: -3.5.
+    let sync_android = read_until_state_sync(&mut ws_android).await;
+    let sync_peer = read_until_state_sync(&mut ws_peer).await;
+    for sync in [sync_android, sync_peer] {
+        match sync {
+            ServerEvent::StateSync { bus_states, .. } => {
+                let sfx = bus_states
+                    .iter()
+                    .find(|b| b.bus == BusId::Sfx)
+                    .expect("sfx bus present");
+                assert!(sfx.muted, "expected sfx.muted == true in broadcast");
+                assert!((sfx.gain_db - (-3.5)).abs() < 1e-4);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // Smoothly settles to silence in audio mixer within 20 ms (2 blocks of 480 frames).
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    mixer.process_block(&mic_silence, &mut vmic_out, &mut mon_out);
+    mixer.process_block(&mic_silence, &mut vmic_out, &mut mon_out);
+    let max_muted_sfx = vmic_out.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+    assert!(
+        max_muted_sfx < 1e-4,
+        "expected muted SFX bus to silence output, got max={max_muted_sfx}"
+    );
+
+    // 2. Unmute SFX at the preserved -3.5 dB -> audible audio returns & broadcast updates.
+    let unmute_sfx = ClientCommand::SetBusGain {
+        bus: BusId::Sfx,
+        gain_db: -3.5,
+        muted: false,
+    };
+    ws_android
+        .send(WsMessage::Text(
+            serde_json::to_string(&unmute_sfx).expect("json").into(),
+        ))
+        .await
+        .expect("send unmute sfx");
+    let _ = cmd_rx.recv().await;
+    let unmute_sync = read_until_state_sync(&mut ws_peer).await;
+    if let ServerEvent::StateSync { bus_states, .. } = unmute_sync {
+        let sfx = bus_states
+            .iter()
+            .find(|b| b.bus == BusId::Sfx)
+            .expect("sfx bus");
+        assert!(!sfx.muted);
+        assert!((sfx.gain_db - (-3.5)).abs() < 1e-4);
+    }
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    mixer.process_block(&mic_silence, &mut vmic_out, &mut mon_out);
+    assert!(
+        vmic_out.iter().any(|&s| s.abs() > 0.1),
+        "expected SFX audio to return after unmute"
+    );
+
+    // 3. Also verify Mic and Monitor mutes silence their respective outputs.
+    let mute_mic = ClientCommand::SetBusGain {
+        bus: BusId::Mic,
+        gain_db: 0.0,
+        muted: true,
+    };
+    let mute_monitor = ClientCommand::SetBusGain {
+        bus: BusId::Monitor,
+        gain_db: 0.0,
+        muted: true,
+    };
+    ws_android
+        .send(WsMessage::Text(
+            serde_json::to_string(&mute_mic).expect("json").into(),
+        ))
+        .await
+        .expect("mute mic");
+    ws_android
+        .send(WsMessage::Text(
+            serde_json::to_string(&mute_monitor).expect("json").into(),
+        ))
+        .await
+        .expect("mute monitor");
+    let _ = cmd_rx.recv().await;
+    let _ = cmd_rx.recv().await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    let hot_mic = vec![0.35_f32; 480 * 2];
+    mixer.process_block(&hot_mic, &mut vmic_out, &mut mon_out);
+    mixer.process_block(&hot_mic, &mut vmic_out, &mut mon_out);
+    let max_muted_mon = mon_out.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+    assert!(
+        max_muted_mon < 1e-4,
+        "expected Monitor mute to silence local monitor output, got max={max_muted_mon}"
+    );
+
+    let _ = ws_android.close(None).await;
+    let _ = ws_peer.close(None).await;
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&upload_dir);
+}

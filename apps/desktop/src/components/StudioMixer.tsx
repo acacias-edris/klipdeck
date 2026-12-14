@@ -25,6 +25,7 @@ export interface StudioMixerProps {
   onSetBusGain: (bus: BusId, gainDb: number, muted: boolean) => void;
   onToggleAutoDucking: () => void;
   onToggleRnnoise: () => void;
+  onCloseDrawer?: () => void;
 }
 
 const BUS_META: Record<
@@ -87,6 +88,7 @@ export const StudioMixer = memo(function StudioMixer({
   onSetBusGain,
   onToggleAutoDucking,
   onToggleRnnoise,
+  onCloseDrawer,
 }: StudioMixerProps) {
   const [faders, setFaders] = useState<BusFaderState[]>(() => buildInitialFaders(busStates));
   const [duckingActive, setDuckingActive] = useState(initialDuckingActive);
@@ -242,6 +244,17 @@ export const StudioMixer = memo(function StudioMixer({
             Duck <span className={styles.monoNum}>{attenuationLabel}</span>:{' '}
             {autoDuckingEnabled ? 'ON' : 'OFF'}
           </button>
+
+          {onCloseDrawer ? (
+            <button
+              type="button"
+              className={styles.drawerCloseBtn}
+              aria-label="Close Studio Mixer drawer"
+              onClick={onCloseDrawer}
+            >
+              Close
+            </button>
+          ) : null}
         </div>
       </div>
 

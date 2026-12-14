@@ -1,26 +1,111 @@
-:root {
-  --bg-canvas: #090b0e;
+:root,
+[data-theme='stage'] {
+  color-scheme: dark;
+
+  /* Surfaces — High-Contrast Stage (Arm's-Length Glanceability) */
+  --bg-canvas: #000000;
+  --bg-canvas-gradient: #000000;
+  --bg-mobile-canvas: #000000;
   --bg-oled-pure: #000000;
-  --bg-surface: #12161d;
-  --bg-elevated: #1b222c;
-  --text-primary: #f3f6fa;
-  --text-secondary: #8f9bae;
-  --border-default: #252e3d;
-  --accent-primary: #00d4a6;
-  --accent-hover: #1ae5b8;
-  --accent-clipper: #f59e0b;
-  --bus-ambience: #38bdf8;
-  --status-success: #22c55e;
-  --status-warning: #f59e0b;
-  --status-danger: #ef4444;
-  --cat-stinger: #f59e0b;
-  --cat-reaction: #00d4a6;
-  --cat-ambience: #38bdf8;
-  --cat-combat: #fb923c;
-  --cat-utility: #94a3b8;
+  --bg-surface: #0d0f12;
+  --bg-elevated: #171b21;
+  --bg-track: #000000;
+  --bg-glass: #0d0f12;
+  --bg-glass-modal: #171b21;
+  --bg-glass-solid: #0d0f12;
+  --glass-blur: 0px;
+
+  /* Borders & Seams — WCAG >= 3:1 Active Boundaries */
+  --border-hairline: #3a4454;
+  --border-default: #58677e;
+  --border-strong: #8899b2;
+  --border-glass-specular: #58677e;
+
+  /* Text Hierarchy — WCAG AAA Primary & Secondary Labels */
+  --text-primary: #ffffff;
+  --text-secondary: #c8d1de;
+  --text-muted: #a6b2c4;
+
+  /* Brand & Action Accents + Verified Foreground Inks */
+  --accent-primary: #14f1c0;
+  --accent-hover: #52f7d2;
+  --on-accent: #000000;
+  --accent-clipper: #ffb020;
+  --on-clipper: #000000;
+  --focus-ring: #ffffff;
+
+  /* Audio Status Semantics + Verified Foreground Inks */
+  --status-success: #34e073;
+  --on-success: #000000;
+  --status-warning: #ffb020;
+  --on-warning: #000000;
+  --status-danger: #ff6666;
+  --on-danger: #000000;
+
+  /* 4-Bus Mixer Channel Fills */
+  --bus-mic: #34e073;
+  --bus-ambience: #5ce1ff;
+  --bus-sfx: #14f1c0;
+  --bus-monitor: #c8d1de;
+
+  /* Pad Category Top Bevels */
+  --cat-stinger: #ffb020;
+  --cat-reaction: #14f1c0;
+  --cat-ambience: #5ce1ff;
+  --cat-combat: #ffa24c;
+  --cat-utility: #c8d1de;
+
+  /* Surface Elevation & Scrims */
+  --bevel-top: rgba(255, 255, 255, 0.12);
+  --overlay-scrim: rgba(0, 0, 0, 0.9);
+
+  /* Custom Dark Scrollbars */
+  --scrollbar-track: #000000;
+  --scrollbar-thumb: #58677e;
+  --scrollbar-thumb-hover: #8899b2;
+
+  /* Shape */
   --radius-sm: 6px;
   --radius-md: 12px;
   --radius-lg: 16px;
-  --font-ui: 'Inter', system-ui, -apple-system, sans-serif;
-  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  --radius-pad-idle: 12px;
+  --radius-pad-active: 20px;
+  --radius-pill: 999px;
+
+  /* Mobile Safe-Area Insets */
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+
+  /* Typography Families */
+  --font-ui: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Type Scale (rem-based, >= 12px floor) */
+  --text-xs: 0.75rem;
+  --text-sm: 0.8125rem;
+  --text-base: 0.875rem;
+  --text-md: 1rem;
+  --text-lg: 1.125rem;
+  --text-xl: 1.375rem;
+
+  /* Font Weights (always >= 400 below 18px) */
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+  --weight-bold: 700;
+
+  /* Unitless Line-Heights */
+  --leading-tight: 1.2;
+  --leading-snug: 1.35;
+  --leading-normal: 1.5;
+
+  /* Letter-Spacing */
+  --tracking-tight: -0.015em;
+  --tracking-normal: 0em;
+  --tracking-caps: 0.05em;
+
+  /* Tabular Telemetry Numerals */
+  --font-num-tabular: tabular-nums;
 }

@@ -291,11 +291,15 @@ impl ServerState {
             }
         }
 
-        // 3. Keep the HTTP/WS `StateSyncSnapshot` coherent for bus/ducking/panic updates.
+        // 3. Keep the HTTP/WS `StateSyncSnapshot` coherent and broadcast if standalone mixer handles it.
+        let mut updated_snapshot_event: Option<ServerEvent> = None;
         match &cmd {
             ClientCommand::PanicStopAll => {
                 if let Ok(mut guard) = self.state_snapshot.write() {
                     guard.active_pads.clear();
+                    if self.mixer_cmd_tx.is_some() {
+                        updated_snapshot_event = Some(guard.to_server_event());
+                    }
                 }
             }
             ClientCommand::SetBusGain {
@@ -314,14 +318,23 @@ impl ServerState {
                             muted: *muted,
                         });
                     }
+                    if self.mixer_cmd_tx.is_some() {
+                        updated_snapshot_event = Some(guard.to_server_event());
+                    }
                 }
             }
             ClientCommand::SetAutoDucking { enabled, .. } => {
                 if let Ok(mut guard) = self.state_snapshot.write() {
                     guard.auto_ducking_enabled = *enabled;
+                    if self.mixer_cmd_tx.is_some() {
+                        updated_snapshot_event = Some(guard.to_server_event());
+                    }
                 }
             }
             _ => {}
+        }
+        if let Some(evt) = updated_snapshot_event {
+            self.broadcast_event(evt);
         }
     }
 

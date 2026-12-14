@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { WatchdogState } from '@klipdeck/shared-ui';
+import { handleTablistKeyDown, useModalFocusTrap } from '../utils/a11y';
 import styles from './SetupWizard.module.css';
 
 export type AudioHealthOverallStatus = 'healthy' | 'warning' | 'error';
@@ -44,7 +45,7 @@ type WizardStep = 1 | 2 | 3;
 
 const WIZARD_STEPS: ReadonlyArray<{ step: WizardStep; label: string }> = [
   { step: 1, label: 'Virtual Mic & Privacy' },
-  { step: 2, label: '400 ms Loopback & Devices' },
+  { step: 2, label: 'Loopback & Devices' },
   { step: 3, label: 'Discord Checklist' },
 ];
 
@@ -97,7 +98,7 @@ function formatWatchdogLabel(state: WatchdogState): string {
     case 'Active':
       return 'Active';
     case 'FallbackDummyClock':
-      return 'Dummy Clock Fallback';
+      return 'Silent Clock';
     case 'Rebinding':
       return 'Rebinding';
   }
@@ -114,7 +115,10 @@ export const SetupWizard = memo(function SetupWizard({
 }: SetupWizardProps) {
   const [activeStep, setActiveStep] = useState<WizardStep>(1);
   const [localCompletedMap, setLocalCompletedMap] = useState<Record<string, boolean>>({});
+  const modalRef = useRef<HTMLDivElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
+
+  useModalFocusTrap(isOpen, modalRef, closeBtnRef);
 
   useEffect(() => {
     setLocalCompletedMap({});
@@ -122,8 +126,6 @@ export const SetupWizard = memo(function SetupWizard({
 
   useEffect(() => {
     if (!isOpen) return;
-    requestAnimationFrame(() => closeBtnRef.current?.focus());
-
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
@@ -204,6 +206,7 @@ export const SetupWizard = memo(function SetupWizard({
   return (
     <div className={styles.backdrop} role="presentation" onClick={onClose}>
       <div
+        ref={modalRef}
         className={styles.modal}
         role="dialog"
         aria-modal="true"
@@ -213,7 +216,7 @@ export const SetupWizard = memo(function SetupWizard({
         <div className={styles.header}>
           <div className={styles.titleRow}>
             <h2 id="setup-wizard-title" className={styles.title}>
-              Audio Setup &amp; 15s Health Check
+              Audio Setup &amp; Health Check
             </h2>
             <span className={`${styles.statusBadge} ${badgeClass}`} aria-live="polite">
               <span className={styles.statusDot} aria-hidden="true" />
@@ -232,11 +235,16 @@ export const SetupWizard = memo(function SetupWizard({
         </div>
 
         <p className={styles.subtitle}>
-          Verify your virtual microphone, check for OS silent-zero privacy blocks, run a live
-          400 ms loopback tone, and lock in Discord voice settings.
+          Verify your virtual mic, check for OS silent-zero privacy blocks, test the 400 ms loopback
+          path, and configure Discord voice settings.
         </p>
 
-        <div className={styles.stepper} role="tablist" aria-label="Audio setup wizard steps">
+        <div
+          className={styles.stepper}
+          role="tablist"
+          aria-label="Audio setup wizard steps"
+          onKeyDown={handleTablistKeyDown}
+        >
           {WIZARD_STEPS.map(({ step, label }) => {
             const selected = activeStep === step;
             let metaText = '';
@@ -262,6 +270,7 @@ export const SetupWizard = memo(function SetupWizard({
                 role="tab"
                 aria-selected={selected}
                 aria-controls={`setup-step-panel-${step}`}
+                tabIndex={selected ? 0 : -1}
                 className={`${styles.stepTab} ${selected ? styles.stepTabActive : ''}`}
                 onClick={() => setActiveStep(step)}
               >
@@ -280,12 +289,10 @@ export const SetupWizard = memo(function SetupWizard({
         {isRunning ? (
           <div className={styles.loadingPanel} role="status" aria-live="polite">
             <div className={styles.loadingHeader}>
-              <span className={styles.loadingTitle}>
-                Running 15-Second Audio Health Check…
-              </span>
+              <span className={styles.loadingTitle}>Running 15s Audio Health Check…</span>
               <span className={styles.loadingSub}>
-                Inspecting virtual mic bindings, sampling 500 ms input for silent-zero privacy
-                blocks, playing 400 ms diagnostic tone, and probing Bluetooth HFP / Exclusive Mode.
+                Sampling 500 ms input for silent-zero blocks, playing a 400 ms test tone, and
+                checking Bluetooth HFP and Exclusive Mode.
               </span>
             </div>
             <div className={styles.skeletonList} aria-hidden="true">
@@ -315,17 +322,17 @@ export const SetupWizard = memo(function SetupWizard({
             role="region"
             aria-label="Audio health check not run"
           >
-            <h3 className={styles.emptyTitle}>No Audio Health Check Run Yet</h3>
+            <h3 className={styles.emptyTitle}>No Health Check Run Yet</h3>
             <p className={styles.emptyCopy}>
-              Run the 15-second diagnostic to verify your virtual mic endpoint, detect silent-zero OS
-              microphone blocks, play a 400 ms loopback test tone, and inspect Discord settings.
+              Run the 15-second diagnostic to verify your virtual mic, detect OS privacy blocks,
+              play a 400 ms loopback tone, and check Discord settings.
             </p>
             <button
               type="button"
               className={styles.primaryBtn}
               onClick={() => void onRunCheck()}
             >
-              Run 15s Health Check
+              Run Health Check
             </button>
           </section>
         ) : (
@@ -358,19 +365,16 @@ export const SetupWizard = memo(function SetupWizard({
                   <div className={styles.silentZeroBanner} role="alert">
                     <div className={styles.silentZeroHeader}>
                       <AlertTriangleIcon />
-                      <span>
-                        Microphone Blocked by OS Privacy Settings (Pure Digital Silence Detected)
-                      </span>
+                      <span>Microphone Blocked by OS Privacy Settings</span>
                     </div>
                     <p className={styles.silentZeroCopy}>
-                      KlipDeck read pure 0.0 digital silence for 500 ms without an OS device error.
-                      On Windows 11, open{' '}
+                      KlipDeck read pure 0.0 digital silence for 500 ms without a device error. On
+                      Windows 11, open{' '}
                       <strong>
                         Settings → Privacy &amp; security → Microphone → Let desktop apps access
                         your microphone
                       </strong>
-                      . On Linux, check PipeWire/PulseAudio input mute and physical headset mute
-                      switches.
+                      . On Linux, check PipeWire input mute and headset mic switches.
                     </p>
                     <div className={styles.silentZeroActions}>
                       <button
@@ -378,7 +382,7 @@ export const SetupWizard = memo(function SetupWizard({
                         className={styles.retryBtn}
                         onClick={() => void onRunCheck()}
                       >
-                        Re-Run 15s Health Check
+                        Re-Run Check
                       </button>
                     </div>
                   </div>
@@ -386,11 +390,9 @@ export const SetupWizard = memo(function SetupWizard({
                   <div className={styles.okBanner} role="status">
                     <CheckCircleIcon className={styles.okIcon} />
                     <div className={styles.okContent}>
-                      <span className={styles.okTitle}>
-                        OS Microphone Signal Active (No Silent-Zero Block)
-                      </span>
+                      <span className={styles.okTitle}>Microphone Signal Active</span>
                       <p className={styles.okCopy}>
-                        Non-zero microphone samples confirmed across the 500 ms capture window.
+                        Non-zero input samples confirmed across the 500 ms capture window.
                       </p>
                     </div>
                   </div>
@@ -426,7 +428,7 @@ export const SetupWizard = memo(function SetupWizard({
                     }`}
                   >
                     <div className={styles.diagHeader}>
-                      <span className={styles.diagTitle}>Audio Watchdog Supervisor</span>
+                      <span className={styles.diagTitle}>Audio Watchdog</span>
                       <span
                         className={`${styles.diagPill} ${
                           report.watchdog_state === 'Active'
@@ -440,15 +442,15 @@ export const SetupWizard = memo(function SetupWizard({
                     <span className={styles.diagValue}>{report.watchdog_state}</span>
                     <p className={styles.diagCopy}>
                       {report.watchdog_state === 'Active'
-                        ? 'OS audio callbacks are firing within the 500 ms watchdog budget.'
-                        : 'Callback heartbeat stalled (>500 ms). KlipDeck switched to its silent clock until the device rebinds.'}
+                        ? 'Audio callbacks are firing within the 500 ms watchdog budget.'
+                        : 'Callback heartbeat stalled (>500 ms). Switched to silent clock until devices rebind.'}
                     </p>
                   </div>
                 </div>
 
                 {report.remediation_steps.length > 0 ? (
                   <div className={styles.remediationBox}>
-                    <h3 className={styles.sectionHeading}>Recommended Remediation Steps</h3>
+                    <h3 className={styles.sectionHeading}>Recommended Fixes</h3>
                     <ol className={styles.remediationList}>
                       {report.remediation_steps.map((stepText, idx) => (
                         <li key={idx}>{stepText}</li>
@@ -465,8 +467,8 @@ export const SetupWizard = memo(function SetupWizard({
                   <div className={styles.loopbackSummary}>
                     <h3 className={styles.sectionHeading}>Live 400 ms Loopback Test</h3>
                     <p className={styles.diagCopy}>
-                      Plays a short 400 ms diagnostic tone through your 48 kHz internal graph and
-                      verifies the virtual mic loopback path.
+                      Plays a 400 ms test tone through the 48 kHz internal graph and verifies
+                      virtual mic loopback routing.
                     </p>
                   </div>
                   <button
@@ -475,13 +477,13 @@ export const SetupWizard = memo(function SetupWizard({
                     disabled={isRunning}
                     onClick={() => void onRunCheck()}
                   >
-                    Run 15s Health Check
+                    Run Health Check
                   </button>
                 </div>
 
                 <div className={styles.telemetryRow}>
                   <div className={styles.telemetryCell}>
-                    <span className={styles.telemetryLabel}>400 ms Diagnostic Tone</span>
+                    <span className={styles.telemetryLabel}>400 ms Test Tone</span>
                     <span
                       className={`${styles.telemetryValue} ${
                         report.diagnostic_tone_played ? styles.telemetryOk : styles.telemetryWarn
@@ -491,7 +493,7 @@ export const SetupWizard = memo(function SetupWizard({
                     </span>
                   </div>
                   <div className={styles.telemetryCell}>
-                    <span className={styles.telemetryLabel}>Loopback Verification</span>
+                    <span className={styles.telemetryLabel}>Loopback Path</span>
                     <span
                       className={`${styles.telemetryValue} ${
                         report.loopback_verified ? styles.telemetryOk : styles.telemetryWarn
@@ -501,7 +503,7 @@ export const SetupWizard = memo(function SetupWizard({
                     </span>
                   </div>
                   <div className={styles.telemetryCell}>
-                    <span className={styles.telemetryLabel}>Internal Graph Rate</span>
+                    <span className={styles.telemetryLabel}>Internal Graph</span>
                     <span
                       className={`${styles.telemetryValue} ${
                         report.sample_rate_hz === 48000 ? styles.telemetryOk : styles.telemetryWarn
@@ -519,7 +521,7 @@ export const SetupWizard = memo(function SetupWizard({
                     }`}
                   >
                     <div className={styles.diagHeader}>
-                      <span className={styles.diagTitle}>Bluetooth HFP 8 / 16 kHz Trap</span>
+                      <span className={styles.diagTitle}>Bluetooth HFP (8/16 kHz)</span>
                       <span
                         className={`${styles.diagPill} ${
                           report.bluetooth_hfp_detected ? styles.diagPillWarn : styles.diagPillOk
@@ -531,8 +533,8 @@ export const SetupWizard = memo(function SetupWizard({
                     <p className={styles.diagCopy}>
                       {report.bluetooth_hfp_details ??
                         (report.bluetooth_hfp_detected
-                          ? 'Bluetooth headset mic switched to 8/16 kHz mono HFP. KlipDeck isolates it with async resampling into the 48 kHz graph.'
-                          : 'No narrowband 8/16 kHz Bluetooth HFP endpoint detected on the active microphone bus.')}
+                          ? 'Bluetooth headset mic switched to narrowband HFP. Isolated via async resampling into the 48 kHz graph.'
+                          : 'No narrowband 8/16 kHz Bluetooth HFP endpoint active on your mic bus.')}
                     </p>
                   </div>
 
@@ -542,7 +544,7 @@ export const SetupWizard = memo(function SetupWizard({
                     }`}
                   >
                     <div className={styles.diagHeader}>
-                      <span className={styles.diagTitle}>Windows Exclusive Mode Risk</span>
+                      <span className={styles.diagTitle}>Windows Exclusive Mode</span>
                       <span
                         className={`${styles.diagPill} ${
                           report.exclusive_mode_risk ? styles.diagPillWarn : styles.diagPillOk
@@ -554,8 +556,8 @@ export const SetupWizard = memo(function SetupWizard({
                     <p className={styles.diagCopy}>
                       {report.exclusive_mode_details ??
                         (report.exclusive_mode_risk
-                          ? 'Exclusive Mode is enabled on an audio endpoint. Uncheck "Allow applications to take exclusive control" in Windows Sound settings to prevent callback steals.'
-                          : 'Shared event-driven audio mode confirmed; other apps cannot hijack the endpoint.')}
+                          ? 'Uncheck "Allow applications to take exclusive control" in Windows Sound settings to prevent audio hijack.'
+                          : 'Shared event-driven mode active; other apps cannot steal the endpoint.')}
                     </p>
                   </div>
                 </div>
@@ -566,7 +568,7 @@ export const SetupWizard = memo(function SetupWizard({
               <>
                 <div className={styles.checklistHeader}>
                   <h3 className={styles.sectionHeading}>
-                    Discord Krisp, Echo Cancellation &amp; AGC Checklist
+                    Discord Krisp, Echo Cancellation &amp; AGC
                   </h3>
                   <span className={styles.checklistCount}>
                     {completedCount}/{checklistItems.length} verified
@@ -576,8 +578,8 @@ export const SetupWizard = memo(function SetupWizard({
                 {checklistItems.length === 0 ? (
                   <div className={styles.emptyPanel}>
                     <p className={styles.emptyCopy}>
-                      No Discord checklist items were provided in this report. Re-run the health
-                      check to load recommended voice settings.
+                      No checklist items found. Run the health check to load recommended Discord
+                      settings.
                     </p>
                   </div>
                 ) : (
@@ -599,7 +601,7 @@ export const SetupWizard = memo(function SetupWizard({
                           <div className={styles.checklistTop}>
                             <span className={styles.checklistTitle}>{item.title}</span>
                             <span className={styles.recommendedPill}>
-                              Recommended: {item.recommended_setting}
+                              {item.recommended_setting}
                             </span>
                           </div>
                           <p className={styles.checklistWhy}>{item.why}</p>
@@ -629,7 +631,7 @@ export const SetupWizard = memo(function SetupWizard({
               disabled={isRunning}
               onClick={() => void onRunCheck()}
             >
-              {isRunning ? 'Running 15s Check…' : 'Run 15s Health Check'}
+              {isRunning ? 'Checking…' : 'Run Health Check'}
             </button>
           </div>
 
@@ -641,7 +643,7 @@ export const SetupWizard = memo(function SetupWizard({
                 disabled={isRunning}
                 onClick={() => setActiveStep((prev) => (prev === 1 ? 2 : 3))}
               >
-                Next Step
+                Next
               </button>
             ) : (
               <button type="button" className={styles.primaryBtn} onClick={onClose}>

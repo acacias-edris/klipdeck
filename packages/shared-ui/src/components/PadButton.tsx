@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useRef } from 'react';
 import { usePlayhead } from '../hooks/usePlayhead';
 import { usePrefersReducedMotion } from '../hooks/usePrefersReducedMotion';
 import { PLAY_MODE_LABELS, type PadCategory, type PlayMode } from '../types/ui';
+import { formatShortcutBadge } from '../utils/hotkeyUtils';
 import styles from './PadButton.module.css';
 
 export interface PadButtonProps {
@@ -14,6 +15,7 @@ export interface PadButtonProps {
   durationSec: number;
   peaks?: number[];
   hotkey?: string;
+  hotkeyDimmed?: boolean;
   chokeGroup?: string;
   isPlaying?: boolean;
   progress?: number;
@@ -56,6 +58,7 @@ export const PadButton = memo(function PadButton({
   durationSec,
   peaks = DEFAULT_PEAKS,
   hotkey,
+  hotkeyDimmed = false,
   chokeGroup,
   isPlaying = false,
   progress = 0,
@@ -209,10 +212,22 @@ export const PadButton = memo(function PadButton({
         </span>
 
         <div className={styles.statusCluster}>
-          {hotkey && !compact ? <span className={styles.hotkey}>{hotkey}</span> : null}
-          {isPlaying || panicFading ? (
+          {hotkey && !compact ? (
+            <span
+              className={`${styles.hotkey} ${hotkeyDimmed ? styles.hotkeyDimmed : ''}`}
+              data-hotkey-dimmed={hotkeyDimmed ? 'true' : 'false'}
+              title={
+                hotkeyDimmed
+                  ? `${formatShortcutBadge(hotkey)} (Global shortcuts paused)`
+                  : formatShortcutBadge(hotkey)
+              }
+            >
+              {formatShortcutBadge(hotkey)}
+            </span>
+          ) : null}
+          {isPlaying ? (
             <svg
-              className={`${styles.ringSvg} ${panicFading ? styles.ringPanicFade : ''}`}
+              className={styles.ringSvg}
               width="22"
               height="22"
               viewBox="0 0 22 22"
@@ -235,7 +250,7 @@ export const PadButton = memo(function PadButton({
                 strokeWidth="2.5"
                 fill="none"
                 strokeDasharray={RING_CIRCUMFERENCE}
-                strokeDashoffset={isPlaying ? initialDashOffset : RING_CIRCUMFERENCE}
+                strokeDashoffset={initialDashOffset}
                 strokeLinecap="round"
                 transform="rotate(-90 11 11)"
               />

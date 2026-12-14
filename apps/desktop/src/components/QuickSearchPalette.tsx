@@ -4,6 +4,7 @@ import {
   type BoardProfile,
   type SoundPad,
 } from '@klipdeck/shared-ui';
+import { useModalFocusTrap } from '../utils/a11y';
 import styles from './QuickSearchPalette.module.css';
 
 export interface QuickSearchPaletteProps {
@@ -66,8 +67,11 @@ export const QuickSearchPalette = memo(function QuickSearchPalette({
 }: QuickSearchPaletteProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const modalRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const resultRefs = useRef<(HTMLButtonElement | null)[]>([]);
+
+  useModalFocusTrap(isOpen, modalRef, inputRef);
 
   const totalPads = useMemo(
     () =>
@@ -112,7 +116,6 @@ export const QuickSearchPalette = memo(function QuickSearchPalette({
     if (!isOpen) return;
     setSearchQuery('');
     setSelectedIndex(0);
-    requestAnimationFrame(() => inputRef.current?.focus());
   }, [isOpen]);
 
   useEffect(() => {
@@ -151,6 +154,7 @@ export const QuickSearchPalette = memo(function QuickSearchPalette({
   return (
     <div className={styles.backdrop} role="presentation" onClick={onClose}>
       <div
+        ref={modalRef}
         className={styles.modal}
         role="dialog"
         aria-modal="true"
@@ -196,12 +200,25 @@ export const QuickSearchPalette = memo(function QuickSearchPalette({
         >
           {totalPads === 0 ? (
             <div className={styles.emptyState}>
-              No sound pads loaded yet. Drop audio clips or import a <code>.klipdeck</code> pack to
-              populate quick search.
+              <p className={styles.emptyText}>
+                No pads loaded yet. Drop audio clips or import a <code>.klipdeck</code> pack to
+                search them here.
+              </p>
             </div>
           ) : hits.length === 0 ? (
             <div className={styles.emptyState}>
-              No matching pads found for “{searchQuery}”.
+              <p className={styles.emptyText}>No matching pads for “{searchQuery}”.</p>
+              <button
+                type="button"
+                className={styles.clearBtn}
+                onClick={() => {
+                  setSearchQuery('');
+                  setSelectedIndex(0);
+                  inputRef.current?.focus();
+                }}
+              >
+                Clear search
+              </button>
             </div>
           ) : (
             hits.map((hit, index) => {
@@ -216,6 +233,7 @@ export const QuickSearchPalette = memo(function QuickSearchPalette({
                   type="button"
                   role="option"
                   aria-selected={selected}
+                  title={hit.pad.title}
                   className={`${styles.item} ${selected ? styles.itemSelected : ''}`}
                   onClick={() => {
                     onSelectPad(hit.profileId, hit.boardId, hit.pad.id);
@@ -227,10 +245,10 @@ export const QuickSearchPalette = memo(function QuickSearchPalette({
                       {hit.isPlaying ? (
                         <span className={styles.playingDot} aria-label="Playing" />
                       ) : null}
-                      {hit.pad.title}
+                      <span className={styles.itemTitleText}>{hit.pad.title}</span>
                     </span>
                     <span className={styles.itemMeta}>
-                      <span>
+                      <span className={styles.itemPath}>
                         {hit.profileName} · {hit.boardName}
                       </span>
                       <span
@@ -241,12 +259,14 @@ export const QuickSearchPalette = memo(function QuickSearchPalette({
                         {PLAY_MODE_LABELS[hit.pad.mode]}
                       </span>
                       {hit.pad.tags.length > 0 ? (
-                        <span>{hit.pad.tags.slice(0, 3).join(', ')}</span>
+                        <span className={styles.itemTags}>
+                          {hit.pad.tags.slice(0, 3).join(', ')}
+                        </span>
                       ) : null}
                     </span>
                   </div>
                   <span className={styles.itemTelemetry}>
-                    <span>{hit.pad.hotkey ?? '—'}</span>
+                    <span className={styles.monoNum}>{hit.pad.hotkey ?? '—'}</span>
                     <span className={styles.monoNum}>{formatDuration(hit.pad.duration_ms)}</span>
                   </span>
                 </button>

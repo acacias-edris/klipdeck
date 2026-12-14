@@ -193,4 +193,37 @@ describe('PadButton', () => {
     expect(btn.getAttribute('aria-pressed')).toBe('true');
     expect(btn.getAttribute('data-hit-flash')).toBe('odd');
   });
+
+  it('dims the pad hotkey badge when global shortcuts are paused', () => {
+    const { rerender } = render(
+      <PadButton
+        id="pad-hk"
+        title="Airhorn"
+        mode="OneShot"
+        lufs={-14.0}
+        durationSec={1.2}
+        hotkey="Ctrl+Alt+1"
+        hotkeyDimmed={false}
+      />,
+    );
+
+    const activeBadge = screen.getByText('CTRL+ALT+1');
+    expect(activeBadge.getAttribute('data-hotkey-dimmed')).toBe('false');
+
+    rerender(
+      <PadButton
+        id="pad-hk"
+        title="Airhorn"
+        mode="OneShot"
+        lufs={-14.0}
+        durationSec={1.2}
+        hotkey="Ctrl+Alt+1"
+        hotkeyDimmed={true}
+      />,
+    );
+
+    const dimmedBadge = screen.getByText('CTRL+ALT+1');
+    expect(dimmedBadge.getAttribute('data-hotkey-dimmed')).toBe('true');
+    expect(dimmedBadge.getAttribute('title')).toMatch(/paused/i);
+  });
 });

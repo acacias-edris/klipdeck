@@ -20,6 +20,7 @@ import type {
   SocketConnectionStatus,
   VuLevelsListener,
 } from '../hooks/useDeckSocket';
+import { triggerTactileHaptic } from '../utils/haptics';
 import { LiveClipperTrim } from './LiveClipperTrim';
 import styles from './PadGrid.module.css';
 
@@ -27,7 +28,7 @@ const BUS_META: Record<
   BusId,
   { label: string; accent: BusFaderState['accent']; channels: 1 | 2 }
 > = {
-  mic: { label: 'Mic', accent: 'primary', channels: 1 },
+  mic: { label: 'Mic', accent: 'success', channels: 1 },
   ambience: { label: 'Ambience', accent: 'ambience', channels: 2 },
   sfx: { label: 'SFX', accent: 'primary', channels: 2 },
   monitor: { label: 'Monitor', accent: 'neutral', channels: 2 },
@@ -73,6 +74,8 @@ const MobileMixerSheet = memo(function MobileMixerSheet({
 }: MobileMixerSheetProps) {
   const [faders, setFaders] = useState<BusFaderState[]>(() => buildInitialFaders(busStates));
   const [duckingActive, setDuckingActive] = useState(false);
+  const fadersRef = useRef(faders);
+  fadersRef.current = faders;
 
   // Sync authoritative gain/mute changes from StateSync while preserving live VU peaks
   useEffect(() => {
@@ -84,7 +87,13 @@ const MobileMixerSheet = memo(function MobileMixerSheet({
         if (synced.gain_db === fader.gainDb && synced.muted === fader.muted) {
           return fader;
         }
-        return { ...fader, gainDb: synced.gain_db, muted: synced.muted };
+        return {
+          ...fader,
+          gainDb: synced.gain_db,
+          muted: synced.muted,
+          peakDbL: synced.muted ? -60 : fader.peakDbL,
+          peakDbR: synced.muted ? -60 : fader.peakDbR,
+        };
       }),
     );
   }, [busStates]);
@@ -95,6 +104,11 @@ const MobileMixerSheet = memo(function MobileMixerSheet({
       const levelByBus = new Map(event.buses.map((b) => [b.bus, b]));
       setFaders((prev) =>
         prev.map((fader) => {
+          if (isError || fader.muted) {
+            return fader.peakDbL === -60 && fader.peakDbR === -60
+              ? fader
+              : { ...fader, peakDbL: -60, peakDbR: -60 };
+          }
           const vu = levelByBus.get(fader.id);
           if (!vu) return fader;
           return {
@@ -105,20 +119,17 @@ const MobileMixerSheet = memo(function MobileMixerSheet({
         }),
       );
     });
-  }, [subscribeVuLevels]);
+  }, [isError, subscribeVuLevels]);
 
   const handleChangeFader = useCallback(
     (id: string, nextDb: number) => {
       const busId = id as BusId;
-      let nextMuted = false;
+      const current = fadersRef.current.find((f) => f.id === busId);
+      const currentMuted = current?.muted ?? false;
       setFaders((prev) =>
-        prev.map((f) => {
-          if (f.id !== busId) return f;
-          nextMuted = f.muted;
-          return { ...f, gainDb: nextDb };
-        }),
+        prev.map((f) => (f.id === busId ? { ...f, gainDb: nextDb } : f)),
       );
-      onSetBusGain(busId, nextDb, nextMuted);
+      onSetBusGain(busId, nextDb, currentMuted);
     },
     [onSetBusGain],
   );
@@ -126,17 +137,22 @@ const MobileMixerSheet = memo(function MobileMixerSheet({
   const handleToggleMute = useCallback(
     (id: string) => {
       const busId = id as BusId;
-      let targetGain = 0;
-      let targetMuted = false;
+      const current = fadersRef.current.find((f) => f.id === busId);
+      if (!current) return;
+      const nextMuted = !current.muted;
       setFaders((prev) =>
-        prev.map((f) => {
-          if (f.id !== busId) return f;
-          targetGain = f.gainDb;
-          targetMuted = !f.muted;
-          return { ...f, muted: targetMuted };
-        }),
+        prev.map((f) =>
+          f.id === busId
+            ? {
+                ...f,
+                muted: nextMuted,
+                peakDbL: nextMuted ? -60 : f.peakDbL,
+                peakDbR: nextMuted ? -60 : f.peakDbR,
+              }
+            : f,
+        ),
       );
-      onSetBusGain(busId, targetGain, targetMuted);
+      onSetBusGain(busId, current.gainDb, nextMuted);
     },
     [onSetBusGain],
   );
@@ -144,13 +160,13 @@ const MobileMixerSheet = memo(function MobileMixerSheet({
   return (
     <div className={styles.mixerSheet}>
       <div className={styles.mixerDuckBanner}>
-        <span>TOUCH MIXER · 48 KHZ</span>
+        <span>Touch Mixer · 48 kHz</span>
         <span className={duckingActive && autoDuckingEnabled ? styles.mixerDuckActive : undefined}>
           {autoDuckingEnabled
             ? duckingActive
-              ? `DUCKING ${duckingAttenuationDb.toFixed(0)} dB`
-              : 'AUTO-DUCK ARMED'
-            : 'AUTO-DUCK OFF'}
+              ? `Ducking ${duckingAttenuationDb.toFixed(0)} dB`
+              : 'Auto-Duck Armed'
+            : 'Auto-Duck Off'}
         </span>
       </div>
       <div className={styles.mobileFaderBank}>
@@ -193,6 +209,7 @@ export interface PadGridProps {
   autoDuckingEnabled: boolean;
   padRuntime: Record<string, MobilePadRuntime>;
   connectionStatus: SocketConnectionStatus;
+  isOffline?: boolean;
   hasSyncedOnce: boolean;
   audioHealth: AudioHealthState;
   previewState?: ViewPreviewState;
@@ -226,6 +243,7 @@ export function PadGrid({
   autoDuckingEnabled,
   padRuntime,
   connectionStatus,
+  isOffline = false,
   hasSyncedOnce,
   audioHealth,
   previewState = 'default',
@@ -246,6 +264,7 @@ export function PadGrid({
   disableEffectsOnOledDim = false,
 }: PadGridProps) {
   const prefersReducedMotion = usePrefersReducedMotion();
+
   const [selectedProfileId, setSelectedProfileId] = useState(activeProfileId);
   const [selectedBoardId, setSelectedBoardId] = useState(activeBoardId);
   const [busFilter, setBusFilter] = useState<'all' | 'ambience' | 'sfx'>('all');
@@ -315,6 +334,21 @@ export function PadGrid({
 
   const hasLoneTrailingPad = filteredPads.length % 3 === 1;
 
+  const handleToggleOledDim = useCallback(() => {
+    triggerTactileHaptic(8, prefersReducedMotion);
+    setOledDim((prev) => !prev);
+  }, [prefersReducedMotion]);
+
+  const handleToggleMixer = useCallback(() => {
+    triggerTactileHaptic(8, prefersReducedMotion);
+    setMixerOpen((prev) => !prev);
+  }, [prefersReducedMotion]);
+
+  const handleClipperTap = useCallback(() => {
+    triggerTactileHaptic(10, prefersReducedMotion);
+    onRequestClipSnapshot();
+  }, [onRequestClipSnapshot, prefersReducedMotion]);
+
   const handleSelectProfile = useCallback(
     (profileId: string) => {
       setSelectedProfileId(profileId);
@@ -335,6 +369,7 @@ export function PadGrid({
     }
 
     onPanicStop();
+    triggerTactileHaptic([20, 30, 20], prefersReducedMotion);
 
     if (!prefersReducedMotion && Object.keys(fadingMap).length > 0) {
       setPanicFadingIds(fadingMap);
@@ -358,8 +393,9 @@ export function PadGrid({
         return next;
       });
       onTriggerPad(padId);
+      triggerTactileHaptic(12, prefersReducedMotion);
     },
-    [onTriggerPad],
+    [onTriggerPad, prefersReducedMotion],
   );
 
   const isConnectionError =
@@ -368,7 +404,7 @@ export function PadGrid({
     connectionStatus === 'no_token';
   const isReconnecting =
     previewState === 'default' &&
-    (connectionStatus === 'connecting' || connectionStatus === 'reconnecting');
+    (isOffline || connectionStatus === 'connecting' || connectionStatus === 'reconnecting');
 
   const effectiveGridState: ViewPreviewState = useMemo(() => {
     if (previewState !== 'default') return previewState;
@@ -378,6 +414,9 @@ export function PadGrid({
     if (filteredPads.length === 0) return 'empty';
     return 'default';
   }, [connectionStatus, filteredPads.length, hasSyncedOnce, previewState]);
+
+  const showLiveConnectionBanner =
+    previewState === 'default' && hasSyncedOnce && (isOffline || isConnectionError || isReconnecting);
 
   const showAudioHealthAlert =
     previewState === 'default' &&
@@ -392,62 +431,67 @@ export function PadGrid({
 
   return (
     <div className={`${styles.phoneShell} ${oledDim ? styles.oledDimShell : ''}`}>
-      <header className={styles.statusBar}>
-        <div
-          className={`${styles.connPill} ${
-            isConnectionError
-              ? styles.connPillError
-              : isReconnecting
-                ? styles.connPillWarning
-                : ''
-          }`}
-          role="status"
-        >
-          <span
-            className={`${styles.connDot} ${
-              isConnectionError
-                ? styles.connDotError
-                : isReconnecting
-                  ? styles.connDotWarning
-                  : ''
-            }`}
-            aria-hidden="true"
-          />
-          <span className={styles.connText}>
-            {previewState === 'error' ? (
-              'LAN Reconnecting…'
-            ) : connectionStatus === 'no_token' ? (
-              'Pairing Token Required'
-            ) : isConnectionError ? (
-              'Link Interrupted'
-            ) : isReconnecting ? (
-              connectionStatus === 'reconnecting' ? (
-                'LAN Reconnecting…'
-              ) : (
-                'Connecting…'
-              )
-            ) : (
-              <>
-                LAN Connected{' '}
-                <span className={styles.monoNum}>
-                  {Math.round(audioHealth.sampleRateHz / 1000)} kHz
-                </span>
-              </>
-            )}
-          </span>
-        </div>
+      <div className={styles.topRegion}>
+        <header className={styles.statusBar}>
+          <div className={styles.statusTopRow}>
+            <div
+              className={`${styles.connPill} ${
+                isConnectionError
+                  ? styles.connPillError
+                  : isReconnecting
+                    ? styles.connPillWarning
+                    : ''
+              }`}
+              role="status"
+            >
+              <span
+                className={`${styles.connDot} ${
+                  isConnectionError
+                    ? styles.connDotError
+                    : isReconnecting
+                      ? styles.connDotWarning
+                      : ''
+                }`}
+                aria-hidden="true"
+              />
+              <span className={styles.connText}>
+                {previewState === 'error' ? (
+                  'Connection Lost'
+                ) : connectionStatus === 'no_token' ? (
+                  'Pairing Required'
+                ) : isOffline ? (
+                  'Offline'
+                ) : isConnectionError ? (
+                  'Connection Lost'
+                ) : isReconnecting ? (
+                  connectionStatus === 'reconnecting' ? (
+                    'Reconnecting…'
+                  ) : (
+                    'Connecting…'
+                  )
+                ) : (
+                  <>
+                    LAN ·{' '}
+                    <span className={styles.monoNum}>
+                      {Math.round(audioHealth.sampleRateHz / 1000)} kHz
+                    </span>
+                  </>
+                )}
+              </span>
+            </div>
 
-        <button
-          type="button"
-          className={`${styles.dimToggle} ${oledDim ? styles.dimToggleActive : ''}`}
-          aria-pressed={oledDim}
-          onClick={() => setOledDim((prev) => !prev)}
-        >
-          OLED Dim: {oledDim ? 'ON' : 'OFF'}
-        </button>
-      </header>
+            <button
+              type="button"
+              className={`${styles.dimToggle} ${oledDim ? styles.dimToggleActive : ''}`}
+              aria-pressed={oledDim}
+              onClick={handleToggleOledDim}
+            >
+              OLED Dim: {oledDim ? 'ON' : 'OFF'}
+            </button>
+          </div>
+        </header>
 
-      <div className={styles.controlsHeader}>
+        <div className={styles.controlsHeader}>
         {profiles.length > 0 ? (
           <nav className={styles.boardScroller} aria-label="Soundboard profiles">
             {profiles.map((profile) => {
@@ -495,15 +539,35 @@ export function PadGrid({
               aria-pressed={busFilter === filter}
               onClick={() => setBusFilter(filter)}
             >
-              {filter === 'all' ? 'ALL' : filter === 'ambience' ? 'AMBIENCE' : 'SFX'}
+              {filter === 'all' ? 'All' : filter === 'ambience' ? 'Ambience' : 'SFX'}
             </button>
           ))}
         </div>
 
+        {showLiveConnectionBanner ? (
+          <div
+            className={`${styles.healthAlertBanner} ${
+              isConnectionError ? styles.healthAlertDanger : ''
+            }`}
+            role={isConnectionError ? 'alert' : 'status'}
+          >
+            <span className={styles.healthAlertText}>
+              {isOffline
+                ? 'You are offline. Reconnect to Wi-Fi or USB to trigger pads.'
+                : isConnectionError
+                  ? 'Disconnected from KlipDeck Desktop. Check Wi-Fi or USB cable.'
+                  : 'Connection interrupted. Reconnecting to KlipDeck Desktop…'}
+            </span>
+            <button type="button" className={styles.bannerRetryBtn} onClick={onReconnect}>
+              {isOffline ? 'Retry' : 'Reconnect'}
+            </button>
+          </div>
+        ) : null}
+
         {showAudioHealthAlert ? (
           <div
             className={`${styles.healthAlertBanner} ${
-              audioHealth.watchdogState !== 'Active' || audioHealth.errorMessage
+              audioHealth.watchdogState === 'FallbackDummyClock' || Boolean(audioHealth.errorMessage)
                 ? styles.healthAlertDanger
                 : ''
             }`}
@@ -513,11 +577,14 @@ export function PadGrid({
               {audioHealth.errorMessage
                 ? audioHealth.errorMessage
                 : audioHealth.silentZeroMicDetected
-                  ? 'Silent-Zero Mic Detected (check Windows privacy / hardware mute)'
-                  : `Audio Watchdog: ${audioHealth.watchdogState}`}
+                  ? 'Mic input is silent. Unmute your mic or allow microphone access in OS privacy settings.'
+                  : audioHealth.watchdogState === 'FallbackDummyClock'
+                    ? 'Audio device stalled. Using silent clock—reconnect your headset or audio device on desktop.'
+                    : 'Rebinding audio devices on desktop… Playback resumes automatically.'}
             </span>
           </div>
         ) : null}
+        </div>
       </div>
 
       <main className={styles.gridScroll}>
@@ -528,43 +595,43 @@ export function PadGrid({
             title={
               effectiveGridState === 'error'
                 ? connectionStatus === 'no_token'
-                  ? 'QR Session Token Missing'
-                  : 'Desktop WebSocket Link Interrupted'
+                  ? 'Pairing Token Required'
+                  : 'Cannot Reach KlipDeck Desktop'
                 : effectiveGridState === 'empty'
                   ? busFilter !== 'all' && allBoardPads.length > 0
-                    ? `No ${busFilter.toUpperCase()} Pads on This Board`
-                    : 'No Pads on This Mobile Board'
+                    ? `No ${busFilter === 'ambience' ? 'Ambience' : 'SFX'} Pads on This Board`
+                    : 'No Pads on This Board'
                   : undefined
             }
             description={
               effectiveGridState === 'error'
                 ? connectionStatus === 'no_token'
-                  ? 'Open this page by scanning the pairing QR code on KlipDeck Desktop so the session token is included.'
-                  : 'Ensure phone and PC share Wi-Fi or run adb reverse tcp:47821 tcp:47821 over USB.'
+                  ? 'Scan the QR code in KlipDeck Desktop to open this remote with an active session token.'
+                  : 'Connect phone and PC to the same Wi-Fi network, or run adb reverse tcp:47821 tcp:47821 over USB.'
                 : effectiveGridState === 'empty'
                   ? busFilter !== 'all' && allBoardPads.length > 0
-                    ? 'Switch back to ALL pads or tap Clip Last 10s below to capture a new sound.'
-                    : 'Import audio clips on KlipDeck Desktop or tap Clip Last 10s below.'
+                    ? 'Show all pads or tap Clip Last 10s below to capture a new sound.'
+                    : 'Add audio clips in KlipDeck Desktop, or tap Clip Last 10s below to capture one now.'
                   : undefined
             }
             primaryActionLabel={
               effectiveGridState === 'error'
-                ? 'Reconnect Socket'
+                ? connectionStatus === 'no_token'
+                  ? 'Retry Connection'
+                  : 'Reconnect'
                 : busFilter !== 'all' && allBoardPads.length > 0
                   ? 'Show All Pads'
                   : 'Clip Last 10s'
             }
-            secondaryActionLabel={effectiveGridState === 'error' ? 'Retry Connection' : undefined}
             onPrimaryAction={() => {
               if (effectiveGridState === 'error') {
                 onReconnect();
               } else if (busFilter !== 'all' && allBoardPads.length > 0) {
                 setBusFilter('all');
               } else {
-                onRequestClipSnapshot();
+                handleClipperTap();
               }
             }}
-            onSecondaryAction={effectiveGridState === 'error' ? onReconnect : undefined}
           />
         ) : (
           <div className={styles.padGrid}>
@@ -601,7 +668,7 @@ export function PadGrid({
       </main>
 
       <section className={styles.bottomDock} aria-label="Touch mixer, clipper, and panic controls">
-        {mixerOpen ? (
+        <div className={`${styles.mixerSheetWrap} ${mixerOpen ? styles.mixerSheetWrapOpen : ''}`}>
           <MobileMixerSheet
             busStates={busStates}
             autoDuckingEnabled={autoDuckingEnabled}
@@ -610,23 +677,23 @@ export function PadGrid({
             isError={isConnectionError}
             onSetBusGain={onSetBusGain}
           />
-        ) : null}
+        </div>
 
-        <div className={styles.thumbActionRow}>
+        <div className={styles.thumbDock}>
           <button
             type="button"
             className={styles.mixerDrawerToggle}
             aria-expanded={mixerOpen}
-            onClick={() => setMixerOpen((prev) => !prev)}
+            onClick={handleToggleMixer}
           >
             <span>Touch Mixer</span>
-            <span className={styles.mixerToggleMeta}>{mixerOpen ? 'HIDE' : 'OPEN'}</span>
+            <span className={styles.mixerToggleMeta}>{mixerOpen ? 'Hide' : 'Open'}</span>
           </button>
 
           <button
             type="button"
             className={styles.clipperCta}
-            onClick={onRequestClipSnapshot}
+            onClick={handleClipperTap}
           >
             Clip Last 10s
           </button>
@@ -642,7 +709,7 @@ export function PadGrid({
         activeBoardId={targetClipBoardId}
         activeBoardName={targetClipBoardName}
         errorMessage={clipError}
-        onRetrySnapshot={onRequestClipSnapshot}
+        onRetrySnapshot={handleClipperTap}
         onSaveAndPlay={onSaveAndPlayClip}
         onClose={onCloseClipper}
       />

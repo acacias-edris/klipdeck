@@ -7,6 +7,7 @@ import {
   saveTrimmedClip,
 } from '../api/tauriClient';
 import type { ClipSnapshotDto, PreviewMode } from '../types/ipc';
+import { useModalFocusTrap } from '../utils/a11y';
 import styles from './ClipperModal.module.css';
 
 export interface ClipperModalProps {
@@ -60,10 +61,13 @@ export const ClipperModal = memo(function ClipperModal({
   const [title, setTitle] = useState('');
   const [targetBoardId, setTargetBoardId] = useState(activeBoardId);
 
+  const modalRef = useRef<HTMLDivElement>(null);
   const waveformRef = useRef<HTMLDivElement>(null);
   const draggingHandleRef = useRef<'start' | 'end' | null>(null);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
+
+  useModalFocusTrap(isOpen, modalRef, closeBtnRef);
 
   const boardOptions = useMemo(() => {
     const options: Array<{ id: string; label: string }> = [];
@@ -97,7 +101,7 @@ export const ClipperModal = memo(function ClipperModal({
         if (previewMode === 'error') {
           setSnapshot(null);
           setErrorMsg(
-            'Loopback capture buffer is unavailable. Check audio device routing and retry.',
+            'Loopback capture buffer is unavailable. Check audio routing and retry.',
           );
           return;
         }
@@ -111,7 +115,7 @@ export const ClipperModal = memo(function ClipperModal({
         }
         setSnapshot(null);
         setErrorMsg(
-          'Tauri desktop runtime is unavailable. Launch the desktop app to capture live loopback audio.',
+          'Desktop runtime is unavailable. Launch KlipDeck to capture live loopback audio.',
         );
         return;
       }
@@ -138,7 +142,6 @@ export const ClipperModal = memo(function ClipperModal({
     setTitle('');
     setIsSaving(false);
     void loadSnapshot(windowDurationMs);
-    requestAnimationFrame(() => closeBtnRef.current?.focus());
   }, [activeBoardId, boardOptions, isOpen, loadSnapshot, windowDurationMs]);
 
   const totalDurationMs = snapshot?.duration_ms ?? 0;
@@ -217,7 +220,7 @@ export const ClipperModal = memo(function ClipperModal({
       event.preventDefault();
       if (!snapshot || totalDurationMs <= 0) return;
       if (!targetBoardId) {
-        setErrorMsg('Select or create a board before saving this clip.');
+        setErrorMsg('Select or create a board before saving.');
         return;
       }
 
@@ -274,6 +277,7 @@ export const ClipperModal = memo(function ClipperModal({
   return (
     <div className={styles.backdrop} role="presentation" onClick={onClose}>
       <div
+        ref={modalRef}
         className={styles.modal}
         role="dialog"
         aria-modal="true"
@@ -281,12 +285,9 @@ export const ClipperModal = memo(function ClipperModal({
         onClick={(event) => event.stopPropagation()}
       >
         <div className={styles.header}>
-          <div className={styles.titleCluster}>
-            <span className={styles.clipperBadge}>LOOPBACK CAPTURE</span>
-            <h2 id="clipper-modal-title" className={styles.title}>
-              Clip &amp; Trim Loopback Audio
-            </h2>
-          </div>
+          <h2 id="clipper-modal-title" className={styles.title}>
+            Trim Loopback Clip
+          </h2>
 
           <div className={styles.headerActions}>
             <div className={styles.durationSwitch} role="group" aria-label="Loopback window length">
@@ -331,12 +332,12 @@ export const ClipperModal = memo(function ClipperModal({
               className={styles.retryBtn}
               onClick={() => void loadSnapshot(windowDurationMs)}
             >
-              Retry Snapshot
+              Retry Capture
             </button>
           </div>
         ) : isEmpty ? (
           <div className={styles.emptyState} role="status">
-            <h3 className={styles.emptyTitle}>No Recent Loopback Audio Captured</h3>
+            <h3 className={styles.emptyTitle}>No Loopback Audio Captured</h3>
             <p className={styles.emptyCopy}>
               Play voice comms or game audio through your loopback endpoint, then capture again.
             </p>
@@ -358,13 +359,13 @@ export const ClipperModal = memo(function ClipperModal({
 
             <div className={styles.telemetryStrip}>
               <span>
-                Start: <strong className={styles.monoNum}>{formatSeconds(startMs)}</strong>
+                Start <strong className={styles.monoNum}>{formatSeconds(startMs)}</strong>
               </span>
               <span>
-                End: <strong className={styles.monoNum}>{formatSeconds(endMs)}</strong>
+                End <strong className={styles.monoNum}>{formatSeconds(endMs)}</strong>
               </span>
               <span>
-                Clip Length:{' '}
+                Length{' '}
                 <strong className={styles.monoHighlight}>
                   {formatSeconds(endMs - startMs)}
                 </strong>
@@ -487,7 +488,7 @@ export const ClipperModal = memo(function ClipperModal({
                   autoComplete="off"
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
-                  placeholder="Squad Clutch Reaction…"
+                  placeholder="Squad Clutch Reaction"
                   className={styles.textInput}
                 />
               </div>
@@ -523,7 +524,7 @@ export const ClipperModal = memo(function ClipperModal({
                 disabled={isSaving}
                 onClick={() => void loadSnapshot(windowDurationMs)}
               >
-                Re-Capture Buffer
+                Re-capture
               </button>
 
               <button
@@ -531,7 +532,7 @@ export const ClipperModal = memo(function ClipperModal({
                 className={styles.saveBtn}
                 disabled={isSaving || boardOptions.length === 0}
               >
-                {isSaving ? 'Saving to Board…' : 'Save to Board'}
+                {isSaving ? 'Saving…' : 'Save to Board'}
               </button>
             </div>
           </form>

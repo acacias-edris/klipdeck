@@ -1,3 +1,5 @@
+import { useEffect } from 'react';
+import { applyTheme, getStoredTheme } from '@klipdeck/shared-ui';
 import { DeckStudio } from './views/DeckStudio';
 import type { PreviewMode } from './types/ipc';
 
@@ -10,5 +12,9 @@ function readPreviewMode(): PreviewMode | null {
 }
 
 export function App() {
+  useEffect(() => {
+    applyTheme(getStoredTheme());
+  }, []);
+
   return <DeckStudio previewMode={readPreviewMode()} />;
 }

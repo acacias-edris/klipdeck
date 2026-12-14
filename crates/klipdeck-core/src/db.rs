@@ -439,6 +439,13 @@ impl Database {
         Ok(())
     }
 
+    pub fn delete_pad(&self, pad_id: &str) -> DbResult<bool> {
+        let deleted = self
+            .conn
+            .execute("DELETE FROM pads WHERE id = ?1", params![pad_id])?;
+        Ok(deleted > 0)
+    }
+
     pub fn set_setting(&self, key: &str, value_json: &str) -> DbResult<()> {
         self.conn.execute(
             "INSERT INTO settings (key, value_json) VALUES (?1, ?2)
@@ -638,6 +645,11 @@ mod tests {
             Some("true")
         );
 
+        assert!(db.delete_pad("pad-1").expect("delete pad"));
+        assert!(db.get_pad("pad-1").expect("pad removed").is_none());
+        assert!(!db.delete_pad("pad-1").expect("delete nonexistent pad"));
+
+        db.upsert_profile(&profile, 0).expect("re-insert profile");
         db.delete_profile("prof-1").expect("delete profile");
         assert!(db.get_profile("prof-1").expect("get after delete").is_none());
         assert!(db.get_pad("pad-1").expect("pad cascaded").is_none());

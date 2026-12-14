@@ -21,6 +21,8 @@ import type {
   ImportProgressEvent,
   PairingInfoDto,
   PttConfig,
+  ShortcutCommandError,
+  ShortcutSettings,
 } from '../types/ipc';
 
 export function isTauriRuntime(): boolean {
@@ -31,12 +33,50 @@ export function isTauriRuntime(): boolean {
   }
 }
 
+export function parseShortcutCommandError(err: unknown): ShortcutCommandError | null {
+  if (typeof err === 'object' && err !== null) {
+    const rec = err as Record<string, unknown>;
+    if (typeof rec.kind === 'string' && typeof rec.message === 'string') {
+      return {
+        kind: rec.kind as ShortcutCommandError['kind'],
+        message: rec.message,
+        conflict_pad_id:
+          typeof rec.conflict_pad_id === 'string' ? rec.conflict_pad_id : undefined,
+        conflict_pad_title:
+          typeof rec.conflict_pad_title === 'string' ? rec.conflict_pad_title : undefined,
+        shortcut: typeof rec.shortcut === 'string' ? rec.shortcut : undefined,
+      };
+    }
+  }
+  if (typeof err === 'string' && err.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(err) as unknown;
+      return parseShortcutCommandError(parsed);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 export function formatIpcError(err: unknown): string {
+  const shortcutErr = parseShortcutCommandError(err);
+  if (shortcutErr) {
+    return shortcutErr.message;
+  }
   if (typeof err === 'string' && err.trim().length > 0) {
     return err;
   }
   if (err instanceof Error && err.message.trim().length > 0) {
     return err.message;
+  }
+  if (
+    typeof err === 'object' &&
+    err !== null &&
+    'message' in err &&
+    typeof (err as { message?: unknown }).message === 'string'
+  ) {
+    return (err as { message: string }).message;
   }
   return 'Unexpected desktop IPC error.';
 }
@@ -147,6 +187,65 @@ export async function setActiveBoard(profileId: string, boardId: string): Promis
 
 export async function renamePad(padId: string, title: string): Promise<SoundPad> {
   return callCommand<SoundPad>('rename_pad', { padId, title });
+}
+
+export async function getShortcutSettings(): Promise<ShortcutSettings> {
+  return callCommand<ShortcutSettings>('get_shortcut_settings');
+}
+
+export async function setGlobalShortcutsEnabled(enabled: boolean): Promise<ShortcutSettings> {
+  return callCommand<ShortcutSettings>('set_global_shortcuts_enabled', { enabled });
+}
+
+export async function setToggleHotkeysShortcut(
+  hotkey: string | null,
+): Promise<ShortcutSettings> {
+  return callCommand<ShortcutSettings>('set_toggle_hotkeys_shortcut', { hotkey });
+}
+
+export async function setHotkeyToggleChimeEnabled(enabled: boolean): Promise<ShortcutSettings> {
+  return callCommand<ShortcutSettings>('set_hotkey_toggle_chime_enabled', { enabled });
+}
+
+export async function setShortcutRecordingMode(recording: boolean): Promise<ShortcutSettings> {
+  return callCommand<ShortcutSettings>('set_shortcut_recording_mode', { recording });
+}
+
+export async function setPadHotkey(
+  padId: string,
+  hotkey: string | null,
+  forceReassign = false,
+): Promise<SoundPad> {
+  return callCommand<SoundPad>('set_pad_hotkey', { padId, hotkey, forceReassign });
+}
+
+export async function updatePadMetadata(params: {
+  padId: string;
+  name: string;
+  playMode: PlayMode;
+  gainDb: number;
+}): Promise<SoundPad> {
+  return callCommand<SoundPad>('update_pad_metadata', {
+    padId: params.padId,
+    name: params.name,
+    playMode: params.playMode,
+    gainDb: params.gainDb,
+  });
+}
+
+export async function deletePad(padId: string): Promise<void> {
+  await callCommand<void>('delete_pad', { padId });
+}
+
+export async function listenShortcutSettingsChanged(
+  handler: (settings: ShortcutSettings) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<ShortcutSettings>('klipdeck://shortcut-settings-changed', (event) => {
+    handler(event.payload);
+  });
 }
 
 export interface ImportAudioOptions {

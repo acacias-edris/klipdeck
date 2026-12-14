@@ -3,8 +3,9 @@
 
 mod health;
 mod ptt;
+mod shortcuts;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,7 +38,7 @@ use ringbuf::traits::{Consumer as _, Split as _};
 use ringbuf::{HeapCons, HeapRb};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use tauri_plugin_global_shortcut::{Shortcut, ShortcutState};
 use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, RwLock as AsyncRwLock};
@@ -54,7 +55,6 @@ const SETTING_AUTO_PROFILE_RULES: &str = "auto_profile_rules";
 
 const EVENT_KLIPDECK: &str = "klipdeck://event";
 const EVENT_IMPORT_PROGRESS: &str = "klipdeck://import-progress";
-const PANIC_GLOBAL_SHORTCUT: &str = "Shift+Escape";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ClipSnapshotDto {
@@ -125,12 +125,6 @@ impl ActivePadPlayback {
 struct ActiveTailEntry {
     pad_id: String,
     handle: TailStreamHandle,
-}
-
-#[derive(Debug, Clone)]
-enum ShortcutAction {
-    PanicStopAll,
-    TriggerPad(String),
 }
 
 struct RuntimeEngineState {
@@ -289,8 +283,14 @@ pub struct AppState {
     backend: StdMutex<PlatformBackendHandle>,
     ptt_engine: StdMutex<ptt::PttEngine>,
     auto_profile_matcher: StdMutex<ptt::AutoProfileMatcher>,
-    shortcut_map: StdMutex<HashMap<u32, ShortcutAction>>,
+    shortcut_settings: StdMutex<shortcuts::ShortcutSettings>,
+    shortcut_recording_mode: AtomicBool,
+    shortcut_issues: StdMutex<Vec<shortcuts::ShortcutRegistrationIssue>>,
+    shortcut_map: StdMutex<HashMap<u32, shortcuts::ShortcutAction>>,
+    pressed_shortcuts: StdMutex<HashSet<u32>>,
     global_shortcuts_available: AtomicBool,
+    tray_toggle_item: StdMutex<Option<MenuItem<tauri::Wry>>>,
+    tray_icon: StdMutex<Option<TrayIcon<tauri::Wry>>>,
     forwarder_shutdown_tx: watch::Sender<bool>,
     background_tasks: StdMutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
     cleaned_up: AtomicBool,
@@ -1071,70 +1071,206 @@ impl AppState {
         Ok(pad)
     }
 
-    async fn sync_global_shortcuts(&self, app: &AppHandle) {
-        if !self.global_shortcuts_available.load(Ordering::Acquire) {
-            return;
+    fn current_shortcut_settings_dto(&self) -> shortcuts::ShortcutSettingsDto {
+        let settings = self
+            .shortcut_settings
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        let registration_errors = self
+            .shortcut_issues
+            .lock()
+            .map(|i| i.clone())
+            .unwrap_or_default();
+        shortcuts::ShortcutSettingsDto {
+            global_shortcuts_enabled: settings.global_shortcuts_enabled,
+            toggle_hotkeys_shortcut: settings.toggle_hotkeys_shortcut,
+            hotkey_toggle_chime_enabled: settings.hotkey_toggle_chime_enabled,
+            panic_shortcut: settings.panic_shortcut,
+            recording_mode: self.shortcut_recording_mode.load(Ordering::Acquire),
+            os_supported: self.global_shortcuts_available.load(Ordering::Acquire),
+            registration_errors,
         }
-        let Some(gs) = app.try_state::<tauri_plugin_global_shortcut::GlobalShortcut<tauri::Wry>>()
-        else {
-            return;
-        };
+    }
 
-        // Unregister previous shortcuts cleanly, then re-register panic + active board hotkeys.
-        let prev_shortcuts: Vec<Shortcut> = {
-            let mut map = match self.shortcut_map.lock() {
-                Ok(m) => m,
-                Err(_) => return,
-            };
+    fn emit_shortcut_settings_changed(&self, app: &AppHandle) {
+        let dto = self.current_shortcut_settings_dto();
+        if let Err(err) = app.emit(shortcuts::EVENT_SHORTCUT_SETTINGS_CHANGED, &dto) {
+            debug!(
+                "failed to emit {} to webview: {err}",
+                shortcuts::EVENT_SHORTCUT_SETTINGS_CHANGED
+            );
+        }
+    }
+
+    fn sync_tray_shortcut_state(&self) {
+        let settings = self
+            .shortcut_settings
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        if let Ok(guard) = self.tray_toggle_item.lock() {
+            if let Some(ref item) = *guard {
+                let _ = item.set_text(shortcuts::format_tray_toggle_label(&settings));
+            }
+        }
+        if let Ok(guard) = self.tray_icon.lock() {
+            if let Some(ref icon) = *guard {
+                let _ = icon.set_tooltip(Some(shortcuts::format_tray_tooltip(&settings)));
+            }
+        }
+    }
+
+    async fn sync_global_shortcuts(&self, app: &AppHandle) -> Vec<shortcuts::ShortcutRegistrationIssue> {
+        if let Ok(mut pressed) = self.pressed_shortcuts.lock() {
+            pressed.clear();
+        }
+        if let Ok(mut map) = self.shortcut_map.lock() {
             map.clear();
-            Vec::new()
-        };
-        let _ = prev_shortcuts;
-        let _ = gs.unregister_all();
-
-        let mut registrations: Vec<(Shortcut, ShortcutAction)> = Vec::new();
-        if let Ok(panic_sc) = PANIC_GLOBAL_SHORTCUT.parse::<Shortcut>() {
-            registrations.push((panic_sc, ShortcutAction::PanicStopAll));
         }
 
-        {
+        let recording_mode = self.shortcut_recording_mode.load(Ordering::Acquire);
+        let settings = self
+            .shortcut_settings
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+
+        let planned = {
             let engine = self.engine.read().await;
-            for profile in &engine.profiles {
-                for board in &profile.boards {
-                    if board.id != engine.active_board_id {
-                        continue;
-                    }
-                    for pad in &board.pads {
-                        if let Some(ref hk) = pad.hotkey {
-                            let trimmed = hk.trim();
-                            if trimmed.is_empty() {
+            let active_profile = engine
+                .profiles
+                .iter()
+                .find(|p| p.id == engine.active_profile_id);
+            shortcuts::plan_shortcut_registrations(&settings, recording_mode, active_profile)
+        };
+
+        let mut issues: Vec<shortcuts::ShortcutRegistrationIssue> = Vec::new();
+        let available = self.global_shortcuts_available.load(Ordering::Acquire);
+        let gs_opt = app.try_state::<tauri_plugin_global_shortcut::GlobalShortcut<tauri::Wry>>();
+
+        if let Some(gs) = gs_opt.as_ref() {
+            let _ = gs.unregister_all();
+        }
+
+        if !recording_mode {
+            if !available || gs_opt.is_none() {
+                for reg in planned {
+                    let err = shortcuts::ShortcutCommandError::os_registration_failed(
+                        &reg.shortcut_str,
+                        "Global shortcuts are unavailable on this display server (Wayland / headless)",
+                    );
+                    issues.push(shortcuts::ShortcutRegistrationIssue {
+                        target: reg.target,
+                        label: reg.label,
+                        shortcut: reg.shortcut_str,
+                        kind: shortcuts::ShortcutErrorKind::OsRegistrationFailed,
+                        message: err.message,
+                    });
+                }
+            } else if let Some(gs) = gs_opt.as_ref() {
+                let mut seen_ids = HashSet::new();
+                for reg in planned {
+                    match reg.shortcut_str.parse::<Shortcut>() {
+                        Ok(shortcut) => {
+                            let id = shortcut.id();
+                            if !seen_ids.insert(id) {
                                 continue;
                             }
-                            if let Ok(sc) = trimmed.parse::<Shortcut>() {
-                                registrations
-                                    .push((sc, ShortcutAction::TriggerPad(pad.id.clone())));
-                            } else {
-                                debug!("ignoring unparseable pad hotkey '{trimmed}' on {}", pad.id);
+                            match gs.register(shortcut) {
+                                Ok(()) => {
+                                    if let Ok(mut map) = self.shortcut_map.lock() {
+                                        map.insert(id, reg.action);
+                                    }
+                                }
+                                Err(err) => {
+                                    debug!(
+                                        "could not register global shortcut '{}' ({}): {err}",
+                                        reg.shortcut_str, reg.label
+                                    );
+                                    let cmd_err = shortcuts::ShortcutCommandError::os_registration_failed(
+                                        &reg.shortcut_str,
+                                        err.to_string(),
+                                    );
+                                    issues.push(shortcuts::ShortcutRegistrationIssue {
+                                        target: reg.target,
+                                        label: reg.label,
+                                        shortcut: reg.shortcut_str,
+                                        kind: shortcuts::ShortcutErrorKind::OsRegistrationFailed,
+                                        message: cmd_err.message,
+                                    });
+                                }
                             }
+                        }
+                        Err(err) => {
+                            debug!(
+                                "ignoring unparseable global shortcut '{}' ({}): {err}",
+                                reg.shortcut_str, reg.label
+                            );
+                            issues.push(shortcuts::ShortcutRegistrationIssue {
+                                target: reg.target,
+                                label: reg.label,
+                                shortcut: reg.shortcut_str.clone(),
+                                kind: shortcuts::ShortcutErrorKind::InvalidFormat,
+                                message: format!("Unrecognized shortcut \"{}\": {err}", reg.shortcut_str),
+                            });
                         }
                     }
                 }
             }
         }
 
-        for (shortcut, action) in registrations {
-            let id = shortcut.id();
-            match gs.register(shortcut) {
-                Ok(()) => {
-                    if let Ok(mut map) = self.shortcut_map.lock() {
-                        map.insert(id, action);
-                    }
-                }
-                Err(err) => {
-                    debug!("could not register global shortcut {shortcut:?}: {err}");
-                }
-            }
+        if let Ok(mut guard) = self.shortcut_issues.lock() {
+            *guard = issues.clone();
         }
+        self.sync_tray_shortcut_state();
+        issues
+    }
+
+    async fn exec_set_global_shortcuts_enabled(
+        &self,
+        app: &AppHandle,
+        enabled: bool,
+        play_chime: bool,
+    ) -> Result<shortcuts::ShortcutSettingsDto, String> {
+        let (changed, chime_enabled) = {
+            let mut settings = self
+                .shortcut_settings
+                .lock()
+                .map_err(|_| "shortcut settings lock poisoned".to_string())?;
+            let changed = settings.global_shortcuts_enabled != enabled;
+            settings.global_shortcuts_enabled = enabled;
+            (changed, settings.hotkey_toggle_chime_enabled)
+        };
+
+        {
+            let db = self.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            shortcuts::persist_global_shortcuts_enabled(&db, enabled)?;
+        }
+
+        self.sync_global_shortcuts(app).await;
+
+        if play_chime && changed && chime_enabled {
+            self.send_mixer_cmd(MixerCommand::PlayMonitorChime { ascending: enabled });
+        }
+
+        self.emit_shortcut_settings_changed(app);
+        Ok(self.current_shortcut_settings_dto())
+    }
+
+    async fn exec_toggle_global_shortcuts(
+        &self,
+        app: &AppHandle,
+    ) -> Result<shortcuts::ShortcutSettingsDto, String> {
+        let next_enabled = {
+            let settings = self
+                .shortcut_settings
+                .lock()
+                .map_err(|_| "shortcut settings lock poisoned".to_string())?;
+            !settings.global_shortcuts_enabled
+        };
+        self.exec_set_global_shortcuts_enabled(app, next_enabled, true)
+            .await
     }
 
     async fn switch_active_profile_board(
@@ -1802,6 +1938,390 @@ async fn rename_pad(
 }
 
 #[tauri::command]
+async fn get_shortcut_settings(
+    state: State<'_, Arc<AppState>>,
+) -> Result<shortcuts::ShortcutSettingsDto, shortcuts::ShortcutCommandError> {
+    Ok(state.current_shortcut_settings_dto())
+}
+
+#[tauri::command]
+async fn set_global_shortcuts_enabled(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<shortcuts::ShortcutSettingsDto, shortcuts::ShortcutCommandError> {
+    state
+        .exec_set_global_shortcuts_enabled(&app, enabled, true)
+        .await
+        .map_err(|msg| {
+            shortcuts::ShortcutCommandError::new(
+                shortcuts::ShortcutErrorKind::OsRegistrationFailed,
+                msg,
+            )
+        })
+}
+
+#[tauri::command]
+async fn set_toggle_hotkeys_shortcut(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    hotkey: Option<String>,
+) -> Result<shortcuts::ShortcutSettingsDto, shortcuts::ShortcutCommandError> {
+    let prev_settings = state
+        .shortcut_settings
+        .lock()
+        .map_err(|_| {
+            shortcuts::ShortcutCommandError::new(
+                shortcuts::ShortcutErrorKind::OsRegistrationFailed,
+                "shortcut settings lock poisoned",
+            )
+        })?
+        .clone();
+    let profiles = {
+        let engine = state.engine.read().await;
+        engine.profiles.clone()
+    };
+
+    let validated = shortcuts::validate_toggle_hotkeys_shortcut(
+        hotkey.as_deref(),
+        &prev_settings,
+        &profiles,
+    )?;
+
+    {
+        let mut guard = state.shortcut_settings.lock().map_err(|_| {
+            shortcuts::ShortcutCommandError::new(
+                shortcuts::ShortcutErrorKind::OsRegistrationFailed,
+                "shortcut settings lock poisoned",
+            )
+        })?;
+        guard.toggle_hotkeys_shortcut = validated.clone();
+    }
+    {
+        let db = self_db_lock(&state).map_err(|e| {
+            shortcuts::ShortcutCommandError::new(
+                shortcuts::ShortcutErrorKind::OsRegistrationFailed,
+                e,
+            )
+        })?;
+        shortcuts::persist_toggle_hotkeys_shortcut(&db, &validated).map_err(|e| {
+            shortcuts::ShortcutCommandError::new(
+                shortcuts::ShortcutErrorKind::OsRegistrationFailed,
+                e,
+            )
+        })?;
+    }
+
+    let recording_mode = state.shortcut_recording_mode.load(Ordering::Acquire);
+    let issues = state.sync_global_shortcuts(&app).await;
+    if let Some(ref target_sc) = validated {
+        if !recording_mode {
+            if let Some(issue) = issues.into_iter().find(|i| i.target == "toggle_hotkeys") {
+                // Roll back so the UI never reflects a toggle hotkey rejected by the OS.
+                if let Ok(mut guard) = state.shortcut_settings.lock() {
+                    guard.toggle_hotkeys_shortcut = prev_settings.toggle_hotkeys_shortcut.clone();
+                }
+                if let Ok(db) = state.db.lock() {
+                    let _ = shortcuts::persist_toggle_hotkeys_shortcut(
+                        &db,
+                        &prev_settings.toggle_hotkeys_shortcut,
+                    );
+                }
+                state.sync_global_shortcuts(&app).await;
+                state.emit_shortcut_settings_changed(&app);
+                return Err(shortcuts::ShortcutCommandError::os_registration_failed(
+                    target_sc,
+                    issue.message,
+                ));
+            }
+        }
+    }
+
+    state.emit_shortcut_settings_changed(&app);
+    Ok(state.current_shortcut_settings_dto())
+}
+
+#[tauri::command]
+async fn set_hotkey_toggle_chime_enabled(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<shortcuts::ShortcutSettingsDto, shortcuts::ShortcutCommandError> {
+    {
+        let mut guard = state.shortcut_settings.lock().map_err(|_| {
+            shortcuts::ShortcutCommandError::new(
+                shortcuts::ShortcutErrorKind::OsRegistrationFailed,
+                "shortcut settings lock poisoned",
+            )
+        })?;
+        guard.hotkey_toggle_chime_enabled = enabled;
+    }
+    {
+        let db = self_db_lock(&state).map_err(|e| {
+            shortcuts::ShortcutCommandError::new(
+                shortcuts::ShortcutErrorKind::OsRegistrationFailed,
+                e,
+            )
+        })?;
+        shortcuts::persist_hotkey_toggle_chime_enabled(&db, enabled).map_err(|e| {
+            shortcuts::ShortcutCommandError::new(
+                shortcuts::ShortcutErrorKind::OsRegistrationFailed,
+                e,
+            )
+        })?;
+    }
+    state.emit_shortcut_settings_changed(&app);
+    Ok(state.current_shortcut_settings_dto())
+}
+
+#[tauri::command]
+async fn set_shortcut_recording_mode(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    recording: bool,
+) -> Result<shortcuts::ShortcutSettingsDto, shortcuts::ShortcutCommandError> {
+    state
+        .shortcut_recording_mode
+        .store(recording, Ordering::Release);
+    state.sync_global_shortcuts(&app).await;
+    state.emit_shortcut_settings_changed(&app);
+    Ok(state.current_shortcut_settings_dto())
+}
+
+#[tauri::command]
+async fn set_pad_hotkey(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    pad_id: String,
+    hotkey: Option<String>,
+    force_reassign: bool,
+) -> Result<SoundPad, shortcuts::ShortcutCommandError> {
+    let settings = state
+        .shortcut_settings
+        .lock()
+        .map_err(|_| {
+            shortcuts::ShortcutCommandError::new(
+                shortcuts::ShortcutErrorKind::OsRegistrationFailed,
+                "shortcut settings lock poisoned",
+            )
+        })?
+        .clone();
+
+    let profiles = {
+        let engine = state.engine.read().await;
+        engine.profiles.clone()
+    };
+
+    let plan = shortcuts::validate_pad_hotkey(
+        &pad_id,
+        hotkey.as_deref(),
+        force_reassign,
+        &settings,
+        &profiles,
+    )?;
+
+    let mut rollback_pads: Vec<(String, Option<String>)> = Vec::new();
+    let updated_pad = {
+        let db = self_db_lock(&state).map_err(|e| {
+            shortcuts::ShortcutCommandError::new(
+                shortcuts::ShortcutErrorKind::OsRegistrationFailed,
+                e,
+            )
+        })?;
+
+        for conflict_id in &plan.cleared_conflict_pad_ids {
+            if let Some(mut conflict_pad) = db.get_pad(conflict_id).map_err(|e| {
+                shortcuts::ShortcutCommandError::new(
+                    shortcuts::ShortcutErrorKind::OsRegistrationFailed,
+                    e.to_string(),
+                )
+            })? {
+                rollback_pads.push((conflict_pad.id.clone(), conflict_pad.hotkey.clone()));
+                conflict_pad.hotkey = None;
+                db.upsert_pad(&conflict_pad).map_err(|e| {
+                    shortcuts::ShortcutCommandError::new(
+                        shortcuts::ShortcutErrorKind::OsRegistrationFailed,
+                        e.to_string(),
+                    )
+                })?;
+            }
+        }
+
+        let mut target_pad = db
+            .get_pad(&pad_id)
+            .map_err(|e| {
+                shortcuts::ShortcutCommandError::new(
+                    shortcuts::ShortcutErrorKind::OsRegistrationFailed,
+                    e.to_string(),
+                )
+            })?
+            .ok_or_else(|| {
+                shortcuts::ShortcutCommandError::not_found(format!("Clip '{pad_id}' not found."))
+            })?;
+        rollback_pads.push((target_pad.id.clone(), target_pad.hotkey.clone()));
+        target_pad.hotkey = plan.normalized_hotkey.clone();
+        db.upsert_pad(&target_pad).map_err(|e| {
+            shortcuts::ShortcutCommandError::new(
+                shortcuts::ShortcutErrorKind::OsRegistrationFailed,
+                e.to_string(),
+            )
+        })?;
+        target_pad
+    };
+
+    state.refresh_profiles_from_db().await.map_err(|e| {
+        shortcuts::ShortcutCommandError::new(shortcuts::ShortcutErrorKind::OsRegistrationFailed, e)
+    })?;
+
+    let recording_mode = state.shortcut_recording_mode.load(Ordering::Acquire);
+    let issues = state.sync_global_shortcuts(&app).await;
+    let target_key = format!("pad:{pad_id}");
+    if let Some(ref bound_sc) = plan.normalized_hotkey {
+        if settings.global_shortcuts_enabled && !recording_mode {
+            if let Some(issue) = issues.into_iter().find(|i| i.target == target_key) {
+                if let Ok(db) = state.db.lock() {
+                    for (prev_id, prev_hk) in rollback_pads {
+                        if let Ok(Some(mut prev_pad)) = db.get_pad(&prev_id) {
+                            prev_pad.hotkey = prev_hk;
+                            let _ = db.upsert_pad(&prev_pad);
+                        }
+                    }
+                }
+                let _ = state.refresh_profiles_from_db().await;
+                state.sync_global_shortcuts(&app).await;
+                state.sync_state_and_emit(&app).await;
+                state.emit_shortcut_settings_changed(&app);
+                return Err(shortcuts::ShortcutCommandError::os_registration_failed(
+                    bound_sc,
+                    issue.message,
+                ));
+            }
+        }
+    }
+
+    state.sync_state_and_emit(&app).await;
+    state.emit_shortcut_settings_changed(&app);
+    Ok(updated_pad)
+}
+
+#[tauri::command]
+async fn update_pad_metadata(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    pad_id: String,
+    name: String,
+    play_mode: PlayMode,
+    gain_db: f32,
+) -> Result<SoundPad, String> {
+    let trimmed = name.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Clip name cannot be empty.".to_string());
+    }
+    if trimmed.chars().count() > 120 {
+        return Err("Clip name must be 120 characters or fewer.".to_string());
+    }
+    if !gain_db.is_finite() {
+        return Err("Gain offset must be a finite number.".to_string());
+    }
+    let clamped_gain_db = gain_db.clamp(-24.0, 12.0);
+
+    let mut pad = {
+        let db = self_db_lock(&state)?;
+        db.get_pad(&pad_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Clip '{pad_id}' not found."))?
+    };
+
+    pad.title = trimmed;
+    pad.mode = play_mode;
+    pad.user_gain_db = clamped_gain_db;
+
+    {
+        let db = self_db_lock(&state)?;
+        db.upsert_pad(&pad).map_err(|e| e.to_string())?;
+    }
+
+    let cached_hdr = {
+        let engine = state.engine.read().await;
+        engine.header_cache.get(&pad.id).cloned()
+    };
+    if let Some(hdr) = cached_hdr {
+        if let Some(handle) = state.server.lock().await.as_ref() {
+            handle.register_pad_voice(RegisteredPadVoice {
+                pad_id: pad.id.clone(),
+                choke_group: pad.choke_group.clone(),
+                bus: pad.bus,
+                mode: pad.mode,
+                gain_linear: db_to_linear(pad.lufs_gain_db + pad.user_gain_db),
+                header_interleaved: Arc::clone(&hdr.header_interleaved),
+                loop_start_frame: pad
+                    .loop_start_ms
+                    .map(|ms| ((ms as usize) * INTERNAL_SAMPLE_RATE_HZ as usize) / 1000),
+                loop_end_frame: pad
+                    .loop_end_ms
+                    .map(|ms| ((ms as usize) * INTERNAL_SAMPLE_RATE_HZ as usize) / 1000),
+            });
+        }
+    }
+
+    state.refresh_profiles_from_db().await?;
+    state.sync_state_and_emit(&app).await;
+    Ok(pad)
+}
+
+#[tauri::command]
+async fn delete_pad(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    pad_id: String,
+) -> Result<(), String> {
+    let existing = {
+        let db = self_db_lock(&state)?;
+        db.get_pad(&pad_id).map_err(|e| e.to_string())?
+    };
+    let Some(pad) = existing else {
+        return Err(format!("Clip '{pad_id}' not found."));
+    };
+
+    let _ = state.exec_stop_pad(&app, pad_id.clone()).await;
+
+    let still_referenced = {
+        let db = self_db_lock(&state)?;
+        let removed = db.delete_pad(&pad_id).map_err(|e| e.to_string())?;
+        if !removed {
+            return Err(format!("Clip '{pad_id}' not found."));
+        }
+        db.list_profiles()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .flat_map(|p| p.boards)
+            .flat_map(|b| b.pads)
+            .any(|other| other.file_path == pad.file_path)
+    };
+
+    if !still_referenced {
+        let audio_path = PathBuf::from(&pad.file_path);
+        if audio_path.is_file()
+            && (audio_path.starts_with(&state.audio_dir) || audio_path.starts_with(&state.clips_dir))
+        {
+            let _ = std::fs::remove_file(&audio_path);
+        }
+    }
+
+    {
+        let mut engine = state.engine.write().await;
+        engine.header_cache.remove(&pad_id);
+        engine.active_pads.retain(|p| p.pad_id != pad_id);
+    }
+
+    state.refresh_profiles_from_db().await?;
+    state.sync_global_shortcuts(&app).await;
+    state.sync_state_and_emit(&app).await;
+    state.emit_shortcut_settings_changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
 async fn import_audio_file(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -2149,15 +2669,25 @@ fn default_bus_states() -> Vec<BusGainState> {
     ]
 }
 
-fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
+fn setup_tray(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    initial_settings: &shortcuts::ShortcutSettings,
+) -> Result<(), tauri::Error> {
     let show_item = MenuItem::with_id(app, "show", "Show KlipDeck", true, None::<&str>)?;
+    let toggle_label = shortcuts::format_tray_toggle_label(initial_settings);
+    let toggle_hotkeys_item =
+        MenuItem::with_id(app, "toggle_hotkeys", &toggle_label, true, None::<&str>)?;
     let panic_item = MenuItem::with_id(app, "panic", "Panic Stop All", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit KlipDeck", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_item, &panic_item, &quit_item])?;
+    let menu = Menu::with_items(
+        app,
+        &[&show_item, &toggle_hotkeys_item, &panic_item, &quit_item],
+    )?;
 
     let mut builder = TrayIconBuilder::with_id("klipdeck-tray")
         .menu(&menu)
-        .tooltip("KlipDeck Studio")
+        .tooltip(shortcuts::format_tray_tooltip(initial_settings))
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => {
@@ -2166,6 +2696,13 @@ fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
                     let _ = win.unminimize();
                     let _ = win.set_focus();
                 }
+            }
+            "toggle_hotkeys" => {
+                let state = Arc::clone(&*app.state::<Arc<AppState>>());
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = state.exec_toggle_global_shortcuts(&app_handle).await;
+                });
             }
             "panic" => {
                 let state = Arc::clone(&*app.state::<Arc<AppState>>());
@@ -2200,7 +2737,13 @@ fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
         builder = builder.icon(icon);
     }
 
-    builder.build(app)?;
+    let tray_icon = builder.build(app)?;
+    if let Ok(mut guard) = state.tray_toggle_item.lock() {
+        *guard = Some(toggle_hotkeys_item);
+    }
+    if let Ok(mut guard) = state.tray_icon.lock() {
+        *guard = Some(tray_icon);
+    }
     Ok(())
 }
 
@@ -2552,6 +3095,7 @@ fn initialize_app_state(app: &AppHandle) -> Result<(), String> {
         .and_then(|json| serde_json::from_str(&json).ok())
         .unwrap_or_else(ptt::default_auto_profile_rules);
     let auto_profile_matcher = ptt::AutoProfileMatcher::new(auto_profile_rules);
+    let initial_shortcut_settings = shortcuts::load_shortcut_settings(&db);
 
     // Boot AudioMixer + LiveClipper + OS AudioBackend (graceful fallback in headless CI).
     let (mut mixer, control) = AudioMixer::new_pair();
@@ -2743,27 +3287,56 @@ fn initialize_app_state(app: &AppHandle) -> Result<(), String> {
     let global_shortcuts_available = match app.plugin(
         tauri_plugin_global_shortcut::Builder::new()
             .with_handler(|app_handle, shortcut, event| {
-                if event.state != ShortcutState::Pressed {
+                let state = Arc::clone(&*app_handle.state::<Arc<AppState>>());
+                if state.shortcut_recording_mode.load(Ordering::Acquire) {
                     return;
                 }
-                let state = Arc::clone(&*app_handle.state::<Arc<AppState>>());
+                let sc_id = shortcut.id();
                 let action = state
                     .shortcut_map
                     .lock()
                     .ok()
-                    .and_then(|map| map.get(&shortcut.id()).cloned());
-                if let Some(act) = action {
-                    let app_c = app_handle.clone();
-                    tauri::async_runtime::spawn(async move {
-                        match act {
-                            ShortcutAction::PanicStopAll => {
-                                let _ = state.exec_panic_stop_all(&app_c).await;
-                            }
-                            ShortcutAction::TriggerPad(pad_id) => {
-                                let _ = state.exec_trigger_pad(&app_c, pad_id).await;
-                            }
+                    .and_then(|map| map.get(&sc_id).cloned());
+                let Some(act) = action else {
+                    return;
+                };
+
+                match event.state {
+                    ShortcutState::Pressed => {
+                        let is_new_press = state
+                            .pressed_shortcuts
+                            .lock()
+                            .map(|mut set| set.insert(sc_id))
+                            .unwrap_or(true);
+                        if !is_new_press {
+                            return;
                         }
-                    });
+                        let app_c = app_handle.clone();
+                        tauri::async_runtime::spawn(async move {
+                            match act {
+                                shortcuts::ShortcutAction::ToggleGlobalShortcuts => {
+                                    let _ = state.exec_toggle_global_shortcuts(&app_c).await;
+                                }
+                                shortcuts::ShortcutAction::PanicStopAll => {
+                                    let _ = state.exec_panic_stop_all(&app_c).await;
+                                }
+                                shortcuts::ShortcutAction::TriggerPad(pad_id) => {
+                                    let _ = state.exec_trigger_pad(&app_c, pad_id).await;
+                                }
+                            }
+                        });
+                    }
+                    ShortcutState::Released => {
+                        if let Ok(mut set) = state.pressed_shortcuts.lock() {
+                            set.remove(&sc_id);
+                        }
+                        if let shortcuts::ShortcutAction::TriggerPad(pad_id) = act {
+                            let app_c = app_handle.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = state.exec_release_pad(&app_c, pad_id).await;
+                            });
+                        }
+                    }
                 }
             })
             .build(),
@@ -2803,15 +3376,22 @@ fn initialize_app_state(app: &AppHandle) -> Result<(), String> {
         backend: StdMutex::new(backend_handle),
         ptt_engine: StdMutex::new(ptt_engine),
         auto_profile_matcher: StdMutex::new(auto_profile_matcher),
+        shortcut_settings: StdMutex::new(initial_shortcut_settings.clone()),
+        shortcut_recording_mode: AtomicBool::new(false),
+        shortcut_issues: StdMutex::new(Vec::new()),
         shortcut_map: StdMutex::new(HashMap::new()),
+        pressed_shortcuts: StdMutex::new(HashSet::new()),
         global_shortcuts_available: AtomicBool::new(global_shortcuts_available),
+        tray_toggle_item: StdMutex::new(None),
+        tray_icon: StdMutex::new(None),
         forwarder_shutdown_tx,
         background_tasks: StdMutex::new(Vec::new()),
         cleaned_up: AtomicBool::new(false),
     });
 
     app.manage(Arc::clone(&state));
-    setup_tray(app).map_err(|e| format!("failed to build system tray: {e}"))?;
+    setup_tray(app, &state, &initial_shortcut_settings)
+        .map_err(|e| format!("failed to build system tray: {e}"))?;
     spawn_background_orchestration(app.clone(), state, cmd_rx_opt, Some(forwarder_handle));
 
     Ok(())
@@ -2847,6 +3427,14 @@ pub fn run() {
             save_board,
             set_active_board,
             rename_pad,
+            get_shortcut_settings,
+            set_global_shortcuts_enabled,
+            set_toggle_hotkeys_shortcut,
+            set_hotkey_toggle_chime_enabled,
+            set_pad_hotkey,
+            set_shortcut_recording_mode,
+            update_pad_metadata,
+            delete_pad,
             import_audio_file,
             import_audio_bytes,
             export_klipdeck_pack,

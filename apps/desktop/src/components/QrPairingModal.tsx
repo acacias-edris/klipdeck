@@ -6,6 +6,7 @@ import {
   isTauriRuntime,
 } from '../api/tauriClient';
 import type { AdbBridgeReport, PairingInfoDto, PreviewMode } from '../types/ipc';
+import { handleTablistKeyDown, useModalFocusTrap } from '../utils/a11y';
 import styles from './QrPairingModal.module.css';
 
 export interface QrPairingModalProps {
@@ -26,7 +27,7 @@ const PREVIEW_PAIRING_INFO: PairingInfoDto = {
   vpn_warning: null,
   active_clients: 1,
   adb_status: 'no_devices',
-  adb_message: 'Preview mode: connect an Android phone via USB and click Enable Android USB Mode.',
+  adb_message: 'Connect an Android phone via USB and select Enable USB Mode.',
 };
 
 export const QrPairingModal = memo(function QrPairingModal({
@@ -42,8 +43,11 @@ export const QrPairingModal = memo(function QrPairingModal({
   const [usbLoading, setUsbLoading] = useState(false);
   const [usbReport, setUsbReport] = useState<AdbBridgeReport | null>(null);
 
+  const modalRef = useRef<HTMLDivElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
   const copyTimerRef = useRef<number | null>(null);
+
+  useModalFocusTrap(isOpen, modalRef, closeBtnRef);
 
   const loadPairing = useCallback(async () => {
     if (previewMode || !isTauriRuntime()) {
@@ -54,7 +58,7 @@ export const QrPairingModal = memo(function QrPairingModal({
       } else {
         setInfo(null);
         setErrorMsg(
-          'Tauri desktop runtime is unavailable. Launch the desktop app to generate a live 256-bit session QR.',
+          'Desktop runtime is unavailable. Launch KlipDeck to generate a 256-bit pairing QR.',
         );
       }
       return;
@@ -81,7 +85,6 @@ export const QrPairingModal = memo(function QrPairingModal({
     setUsbReport(null);
     setCopiedTarget(null);
     void loadPairing();
-    requestAnimationFrame(() => closeBtnRef.current?.focus());
 
     // Refresh connected phone count cleanly while modal is open in live mode
     if (!previewMode && isTauriRuntime()) {
@@ -122,7 +125,7 @@ export const QrPairingModal = memo(function QrPairingModal({
         status: 'ready',
         port: 47821,
         devices: [{ serial: 'PREVIEW-USB-01', state: 'device' }],
-        message: 'Preview: USB ADB reverse tcp:47821 -> tcp:47821 active on 1 device(s).',
+        message: 'USB ADB reverse tcp:47821 active on 1 device.',
       });
       setQrTab('usb');
       return;
@@ -155,6 +158,7 @@ export const QrPairingModal = memo(function QrPairingModal({
   return (
     <div className={styles.backdrop} role="presentation" onClick={onClose}>
       <div
+        ref={modalRef}
         className={styles.modal}
         role="dialog"
         aria-modal="true"
@@ -164,7 +168,7 @@ export const QrPairingModal = memo(function QrPairingModal({
         <div className={styles.header}>
           <div className={styles.titleRow}>
             <h2 id="qr-pairing-title" className={styles.title}>
-              Pair Phone Remote (Zero-Install PWA)
+              Pair Phone Remote
             </h2>
             {info ? (
               <span
@@ -196,17 +200,17 @@ export const QrPairingModal = memo(function QrPairingModal({
         </div>
 
         <p className={styles.subtitle}>
-          Scan from your phone browser on the same Wi-Fi, or enable USB ADB Reverse for &lt;2 ms
-          tethered control that bypasses strict LAN firewalls.
+          Scan from your phone browser on the same Wi-Fi, or enable USB ADB mode for &lt;2 ms
+          tethered control that bypasses LAN firewalls.
         </p>
 
         {isLoading && !info ? (
           <div className={styles.loadingBox} role="status" aria-live="polite">
             <div className={styles.skeletonQr} aria-hidden="true" />
             <div className={styles.loadingTextGroup}>
-              <span className={styles.loadingHeading}>Generating 256-Bit Pairing Session…</span>
+              <span className={styles.loadingHeading}>Generating 256-bit Pairing Session…</span>
               <span className={styles.loadingSub}>
-                Inspecting non-VPN network adapters and ADB devices
+                Checking non-VPN adapters and USB ADB devices
               </span>
             </div>
           </div>
@@ -214,7 +218,7 @@ export const QrPairingModal = memo(function QrPairingModal({
           <div className={styles.errorBox} role="alert">
             <p className={styles.errorText}>{errorMsg}</p>
             <button type="button" className={styles.retryBtn} onClick={() => void loadPairing()}>
-              Retry Pairing Info
+              Retry Pairing
             </button>
           </div>
         ) : info ? (
@@ -226,16 +230,16 @@ export const QrPairingModal = memo(function QrPairingModal({
                 </strong>
                 <p className={styles.vpnCopy}>
                   {info.vpn_warning ??
-                    'LAN Wi-Fi pairing may be blocked by VPN split-tunneling. Use USB ADB Mode if your phone cannot reach the LAN URL.'}
+                    'VPN split-tunneling may block Wi-Fi pairing. Switch to USB ADB Mode if your phone cannot connect.'}
                 </p>
               </div>
             ) : null}
 
             {!info.lan_url ? (
               <div className={styles.emptyLanBanner} role="status">
-                <strong className={styles.emptyLanTitle}>No Non-VPN LAN Adapter Found</strong>
+                <strong className={styles.emptyLanTitle}>No Local Wi-Fi Adapter Found</strong>
                 <p className={styles.emptyLanCopy}>
-                  Connect to local Wi-Fi or use USB ADB Reverse Mode below to pair over USB cable.
+                  Join a local Wi-Fi network or use USB ADB Mode below to pair over cable.
                 </p>
               </div>
             ) : null}
@@ -248,11 +252,19 @@ export const QrPairingModal = memo(function QrPairingModal({
 
             <div className={styles.qrCard}>
               <div className={styles.qrColumn}>
-                <div className={styles.qrTabs} role="tablist" aria-label="QR transport mode">
+                <div
+                  className={styles.qrTabs}
+                  role="tablist"
+                  aria-label="QR transport mode"
+                  onKeyDown={handleTablistKeyDown}
+                >
                   <button
                     type="button"
                     role="tab"
+                    id="qr-tab-lan"
                     aria-selected={qrTab === 'lan'}
+                    aria-controls="qr-panel-display"
+                    tabIndex={qrTab === 'lan' ? 0 : -1}
                     disabled={!info.lan_qr_svg}
                     className={`${styles.qrTab} ${qrTab === 'lan' ? styles.qrTabActive : ''}`}
                     onClick={() => setQrTab('lan')}
@@ -262,7 +274,10 @@ export const QrPairingModal = memo(function QrPairingModal({
                   <button
                     type="button"
                     role="tab"
+                    id="qr-tab-usb"
                     aria-selected={qrTab === 'usb'}
+                    aria-controls="qr-panel-display"
+                    tabIndex={qrTab === 'usb' ? 0 : -1}
                     className={`${styles.qrTab} ${qrTab === 'usb' ? styles.qrTabActive : ''}`}
                     onClick={() => setQrTab('usb')}
                   >
@@ -270,35 +285,41 @@ export const QrPairingModal = memo(function QrPairingModal({
                   </button>
                 </div>
 
-                {activeQrSvg ? (
-                  <div className={styles.qrFrame}>
-                    <img
-                      src={`data:image/svg+xml;utf8,${encodeURIComponent(activeQrSvg)}`}
-                      alt={
-                        qrTab === 'lan'
-                          ? 'LAN Wi-Fi mobile pairing QR code'
-                          : 'USB loopback mobile pairing QR code'
-                      }
-                      width={168}
-                      height={168}
-                      className={styles.qrImage}
-                    />
-                  </div>
-                ) : (
-                  <div className={styles.qrFallback} aria-label="Preview QR placeholder">
-                    <span className={styles.qrFallbackBadge}>QR</span>
-                    <span className={styles.qrFallbackLabel}>
-                      {qrTab === 'lan' ? 'LAN Preview' : 'USB Preview'}
-                    </span>
-                  </div>
-                )}
+                <div
+                  id="qr-panel-display"
+                  role="tabpanel"
+                  aria-labelledby={qrTab === 'lan' ? 'qr-tab-lan' : 'qr-tab-usb'}
+                >
+                  {activeQrSvg ? (
+                    <div className={styles.qrFrame}>
+                      <img
+                        src={`data:image/svg+xml;utf8,${encodeURIComponent(activeQrSvg)}`}
+                        alt={
+                          qrTab === 'lan'
+                            ? 'LAN Wi-Fi mobile pairing QR code'
+                            : 'USB loopback mobile pairing QR code'
+                        }
+                        width={168}
+                        height={168}
+                        className={styles.qrImage}
+                      />
+                    </div>
+                  ) : (
+                    <div className={styles.qrFallback} aria-label="Preview QR placeholder">
+                      <span className={styles.qrFallbackBadge}>QR</span>
+                      <span className={styles.qrFallbackLabel}>
+                        {qrTab === 'lan' ? 'LAN Preview' : 'USB Preview'}
+                      </span>
+                    </div>
+                  )}
+                </div>
               </div>
 
               <div className={styles.detailsColumn}>
                 <div className={styles.endpointBlock}>
                   <div className={styles.endpointHeader}>
                     <span className={styles.endpointLabel}>
-                      LAN Session URL (Port <span className={styles.monoNum}>{info.port}</span>)
+                      LAN URL (Port <span className={styles.monoNum}>{info.port}</span>)
                     </span>
                     {info.lan_url ? (
                       <button
@@ -306,24 +327,24 @@ export const QrPairingModal = memo(function QrPairingModal({
                         className={styles.copyBtn}
                         onClick={() => void handleCopy('lan', info.lan_url!)}
                       >
-                        {copiedTarget === 'lan' ? 'Copied' : 'Copy LAN URL'}
+                        {copiedTarget === 'lan' ? 'Copied' : 'Copy URL'}
                       </button>
                     ) : null}
                   </div>
                   <code className={styles.codeBox}>
-                    {info.lan_url ?? 'Unavailable — no non-VPN LAN IPv4 detected'}
+                    {info.lan_url ?? 'Unavailable — no non-VPN LAN IPv4 found'}
                   </code>
                 </div>
 
                 <div className={styles.endpointBlock}>
                   <div className={styles.endpointHeader}>
-                    <span className={styles.endpointLabel}>USB ADB Reverse URL (Loopback)</span>
+                    <span className={styles.endpointLabel}>USB ADB Reverse URL</span>
                     <button
                       type="button"
                       className={styles.copyBtn}
                       onClick={() => void handleCopy('usb', info.usb_url)}
                     >
-                      {copiedTarget === 'usb' ? 'Copied' : 'Copy USB URL'}
+                      {copiedTarget === 'usb' ? 'Copied' : 'Copy URL'}
                     </button>
                   </div>
                   <code className={styles.codeBox}>{info.usb_url}</code>
@@ -336,9 +357,7 @@ export const QrPairingModal = memo(function QrPairingModal({
                     disabled={usbLoading}
                     onClick={() => void handleEnableUsb()}
                   >
-                    {usbLoading
-                      ? 'Enabling Android USB Mode…'
-                      : 'Enable Android USB Mode (adb reverse)'}
+                    {usbLoading ? 'Enabling USB Mode…' : 'Enable USB Mode (adb reverse)'}
                   </button>
 
                   {adbMessage ? (

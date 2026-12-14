@@ -3,7 +3,7 @@
   flex-direction: column;
   gap: 6px;
   padding: 8px 0;
-  border-top: 1px solid var(--border-default);
+  border-top: 1px solid var(--border-hairline);
 }
 
 .meter:first-child {
@@ -21,8 +21,9 @@
 .label {
   color: var(--text-secondary);
   font-family: var(--font-ui);
-  font-size: 11px;
-  font-weight: 600;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
   letter-spacing: 0.03em;
 }
 
@@ -33,14 +34,15 @@
 }
 
 .clipBadge {
-  padding: 1px 4px;
+  padding: 1px 6px;
   border-radius: var(--radius-sm);
   background-color: var(--status-danger);
-  color: var(--bg-oled-pure);
-  font-family: var(--font-ui);
-  font-size: 9px;
-  font-weight: 800;
-  letter-spacing: 0.05em;
+  color: var(--on-danger);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-bold);
+  line-height: var(--leading-tight);
+  letter-spacing: var(--tracking-caps);
 }
 
 .peakDb {
@@ -48,8 +50,9 @@
   text-align: right;
   color: var(--text-secondary);
   font-family: var(--font-mono);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
+  font-size: var(--text-xs);
+  font-variant-numeric: var(--font-num-tabular);
+  line-height: var(--leading-tight);
 }
 
 .peakClip {
@@ -69,12 +72,14 @@
 }
 
 .channelTag {
-  width: 12px;
+  width: 14px;
+  flex-shrink: 0;
   color: var(--text-secondary);
-  font-family: var(--font-ui);
-  font-size: 10px;
-  font-weight: 600;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
   text-align: center;
+  line-height: var(--leading-tight);
 }
 
 .segments {
@@ -82,11 +87,15 @@
   grid-template-columns: repeat(14, minmax(0, 1fr));
   gap: 2px;
   flex: 1;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-track);
+  border: 1px solid var(--border-hairline);
 }
 
 .segment {
   height: 7px;
-  border-radius: 2px;
+  border-radius: 1px;
   will-change: opacity;
 }
 
@@ -97,24 +106,29 @@
   justify-content: space-between;
   gap: 4px;
   height: 100%;
-  min-width: 16px;
+  min-width: 28px;
 }
 
 .verticalColumns {
   display: flex;
   align-items: stretch;
+  justify-content: flex-start;
   gap: 2px;
   flex: 1;
-  width: 100%;
-  justify-content: center;
+  width: 14px;
+  padding: 1px;
+  border-radius: 3px;
+  background-color: var(--bg-track);
+  border: 1px solid var(--border-hairline);
 }
 
 .verticalCol {
   display: grid;
   grid-template-rows: repeat(14, minmax(0, 1fr));
   gap: 2px;
-  width: 5px;
+  width: 4px;
   height: 100%;
+  flex-shrink: 0;
 }
 
 .vSegment {
@@ -124,10 +138,13 @@
 }
 
 .vPeakReadout {
+  min-width: 4.5ch;
+  text-align: center;
   color: var(--text-secondary);
   font-family: var(--font-mono);
-  font-size: 9px;
-  font-variant-numeric: tabular-nums;
+  font-size: var(--text-xs);
+  font-variant-numeric: var(--font-num-tabular);
+  line-height: var(--leading-tight);
   white-space: nowrap;
 }
 

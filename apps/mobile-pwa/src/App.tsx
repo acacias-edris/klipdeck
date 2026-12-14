@@ -1,5 +1,5 @@
-import { useCallback } from 'react';
-import type { ViewPreviewState } from '@klipdeck/shared-ui';
+import { useCallback, useEffect } from 'react';
+import { applyTheme, getStoredTheme, type ViewPreviewState } from '@klipdeck/shared-ui';
 import { useDeckSocket } from './hooks/useDeckSocket';
 import { PadGrid } from './views/PadGrid';
 
@@ -15,6 +15,11 @@ export function App() {
   const previewState = readPreviewState();
   const socket = useDeckSocket({ enabled: previewState === 'default' });
   const { requestClipSnapshot } = socket;
+
+  useEffect(() => {
+    applyTheme(getStoredTheme());
+  }, []);
+
   const handleRequestClip10s = useCallback(() => {
     requestClipSnapshot(10000);
   }, [requestClipSnapshot]);
@@ -28,6 +33,7 @@ export function App() {
       autoDuckingEnabled={socket.autoDuckingEnabled}
       padRuntime={socket.padRuntime}
       connectionStatus={socket.connectionStatus}
+      isOffline={socket.isOffline}
       hasSyncedOnce={socket.hasSyncedOnce}
       audioHealth={socket.audioHealth}
       previewState={previewState}

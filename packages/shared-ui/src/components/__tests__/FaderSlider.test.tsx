@@ -167,4 +167,39 @@ describe('FaderSlider', () => {
     expect(match).toBeTruthy();
     expect(Number(match?.[1])).toBeCloseTo(expectedPct, 4);
   });
+
+  it('fires onToggleMute on touch/pointer tap and click without triggering fader drag', () => {
+    const onChangeGainDb = vi.fn();
+    const onToggleMute = vi.fn();
+
+    render(
+      <FaderSlider
+        id="sfx"
+        label="SFX"
+        gainDb={-4.5}
+        muted={false}
+        showSolo={false}
+        compact
+        onChangeGainDb={onChangeGainDb}
+        onToggleMute={onToggleMute}
+      />,
+    );
+
+    const slider = screen.getByRole('slider', { name: 'SFX gain fader' });
+    const trackPointerSpy = vi.fn();
+    slider.addEventListener('pointerdown', trackPointerSpy);
+    const pointerCaptureSpy = vi.fn();
+    slider.setPointerCapture = pointerCaptureSpy;
+
+    const muteBtn = screen.getByRole('button', { name: 'Mute SFX' });
+    fireEvent.pointerDown(muteBtn, { pointerId: 1, pointerType: 'touch' });
+    fireEvent.pointerUp(muteBtn, { pointerId: 1, pointerType: 'touch' });
+    fireEvent.click(muteBtn);
+
+    expect(trackPointerSpy).not.toHaveBeenCalled();
+    expect(pointerCaptureSpy).not.toHaveBeenCalled();
+    expect(onChangeGainDb).not.toHaveBeenCalled();
+    expect(onToggleMute).toHaveBeenCalledTimes(1);
+    expect(onToggleMute).toHaveBeenCalledWith('sfx');
+  });
 });

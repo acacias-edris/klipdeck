@@ -106,3 +106,37 @@ export interface AutoProfileSwitchEvent {
   window_title: string;
   target_profile_id: string;
 }
+
+export type ShortcutErrorKind =
+  | 'conflict_pad'
+  | 'reserved_app'
+  | 'reserved_system'
+  | 'invalid_format'
+  | 'os_registration_failed'
+  | 'not_found';
+
+export interface ShortcutRegistrationIssue {
+  target: string;
+  label: string;
+  shortcut: string;
+  kind: ShortcutErrorKind;
+  message: string;
+}
+
+export interface ShortcutSettings {
+  global_shortcuts_enabled: boolean;
+  toggle_hotkeys_shortcut: string | null;
+  hotkey_toggle_chime_enabled: boolean;
+  panic_shortcut: string;
+  recording_mode: boolean;
+  os_supported: boolean;
+  registration_errors: ShortcutRegistrationIssue[];
+}
+
+export interface ShortcutCommandError {
+  kind: ShortcutErrorKind;
+  message: string;
+  conflict_pad_id?: string | null;
+  conflict_pad_title?: string | null;
+  shortcut?: string | null;
+}

@@ -1,8 +1,11 @@
 :root {
   --ease-tactile: cubic-bezier(0.2, 0, 0, 1);
+  --ease-spatial-spring: cubic-bezier(0.16, 1, 0.3, 1);
   --dur-press: 90ms;
   --dur-hit: 120ms;
   --dur-overlay: 120ms;
+  --dur-overlay-enter: 240ms;
+  --dur-morph: 200ms;
   --dur-panic-fade: 150ms;
   --dur-fader-slide: 200ms;
   --meter-release: 300ms;

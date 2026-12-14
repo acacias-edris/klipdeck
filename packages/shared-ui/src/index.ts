@@ -16,6 +16,29 @@ export type { ViewStateBannerProps } from './components/ViewStateBanner';
 export { KlipDeckLogo } from './components/KlipDeckLogo';
 export type { KlipDeckLogoProps } from './components/KlipDeckLogo';
 
+export { HotkeyRecorder } from './components/HotkeyRecorder';
+export type { HotkeyRecorderProps } from './components/HotkeyRecorder';
+
+export {
+  checkReservedShortcut,
+  formatKeyboardEventToShortcut,
+  formatShortcutBadge,
+  isBareTypingKey,
+  normalizeShortcutString,
+  shortcutsMatch,
+} from './utils/hotkeyUtils';
+export type { ReservedShortcutCheckOptions, ShortcutKeyFormatResult } from './utils/hotkeyUtils';
+
+export {
+  DEFAULT_THEME,
+  THEME_STORAGE_KEY,
+  THEMES,
+  applyTheme,
+  getStoredTheme,
+  isThemeId,
+} from './theme';
+export type { ThemeDefinition, ThemeId } from './theme';
+
 export { usePrefersReducedMotion } from './hooks/usePrefersReducedMotion';
 export { usePlayhead, computePlayheadProgress } from './hooks/usePlayhead';
 export type { UsePlayheadOptions } from './hooks/usePlayhead';

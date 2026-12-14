@@ -95,6 +95,8 @@ pub enum MixerCommand {
     SetBusGain { bus: BusId, gain_db: f32, muted: bool },
     SetAutoDucking { enabled: bool, attenuation_db: f32 },
     SetMonitorSelfMicMuted { muted: bool },
+    /// Plays a short, soft confirmation tone strictly to Local Monitor Out (never Virtual Mic).
+    PlayMonitorChime { ascending: bool },
 }
 
 pub struct RetiredVoiceResources {
@@ -323,6 +325,10 @@ pub struct AudioMixer {
     ambience_gain: SmoothedParam,
     sfx_gain: SmoothedParam,
     monitor_gain: SmoothedParam,
+    mic_mute_gain: SmoothedParam,
+    ambience_mute_gain: SmoothedParam,
+    sfx_mute_gain: SmoothedParam,
+    monitor_mute_gain: SmoothedParam,
     duck_gain: SmoothedParam,
     mic_muted: bool,
     ambience_muted: bool,
@@ -335,6 +341,9 @@ pub struct AudioMixer {
     speech_hold_samples: usize,
     speech_attack_coeff: f32,
     speech_release_coeff: f32,
+    chime_active: bool,
+    chime_ascending: bool,
+    chime_frame_idx: usize,
     mic_mono_in: [f32; MIC_CHUNK_FRAMES],
     mic_mono_out: [f32; MIC_CHUNK_FRAMES],
 }
@@ -364,6 +373,10 @@ impl AudioMixer {
             ambience_gain: SmoothedParam::new(1.0, 10.0),
             sfx_gain: SmoothedParam::new(1.0, 10.0),
             monitor_gain: SmoothedParam::new(1.0, 10.0),
+            mic_mute_gain: SmoothedParam::new(1.0, 1.0),
+            ambience_mute_gain: SmoothedParam::new(1.0, 1.0),
+            sfx_mute_gain: SmoothedParam::new(1.0, 1.0),
+            monitor_mute_gain: SmoothedParam::new(1.0, 1.0),
             duck_gain: SmoothedParam::new(1.0, 25.0),
             mic_muted: false,
             ambience_muted: false,
@@ -376,6 +389,9 @@ impl AudioMixer {
             speech_hold_samples: 0,
             speech_attack_coeff: 1.0 - (-1.0 / (sr * 0.005)).exp(),
             speech_release_coeff: 1.0 - (-1.0 / (sr * 0.120)).exp(),
+            chime_active: false,
+            chime_ascending: true,
+            chime_frame_idx: 0,
             mic_mono_in: [0.0; MIC_CHUNK_FRAMES],
             mic_mono_out: [0.0; MIC_CHUNK_FRAMES],
         };
@@ -386,6 +402,57 @@ impl AudioMixer {
             telemetry,
         };
         (mixer, control)
+    }
+
+    #[inline]
+    fn next_monitor_chime_sample(&mut self) -> f32 {
+        if !self.chime_active {
+            return 0.0;
+        }
+        const TOTAL_CHIME_FRAMES: usize = 6720; // 140 ms @ 48 kHz
+        const HALF_CHIME_FRAMES: usize = TOTAL_CHIME_FRAMES / 2;
+        const ATTACK_FRAMES: usize = 384; // 8 ms
+        const RELEASE_FRAMES: usize = 576; // 12 ms
+        const CHIME_PEAK_AMP: f32 = 0.10;
+
+        let idx = self.chime_frame_idx;
+        if idx >= TOTAL_CHIME_FRAMES {
+            self.chime_active = false;
+            self.chime_frame_idx = 0;
+            return 0.0;
+        }
+
+        let (freq_hz, local_idx) = if idx < HALF_CHIME_FRAMES {
+            let f = if self.chime_ascending { 587.33_f32 } else { 880.0_f32 };
+            (f, idx)
+        } else {
+            let f = if self.chime_ascending { 880.0_f32 } else { 587.33_f32 };
+            (f, idx - HALF_CHIME_FRAMES)
+        };
+
+        let attack = if local_idx < ATTACK_FRAMES {
+            let p = local_idx as f32 / ATTACK_FRAMES as f32;
+            0.5 * (1.0 - (PI * p).cos())
+        } else {
+            1.0
+        };
+        let release_start = HALF_CHIME_FRAMES - RELEASE_FRAMES;
+        let release = if local_idx >= release_start {
+            let rem = HALF_CHIME_FRAMES - local_idx;
+            let p = rem as f32 / RELEASE_FRAMES as f32;
+            0.5 * (1.0 - (PI * p).cos())
+        } else {
+            1.0
+        };
+
+        let t = local_idx as f32 / crate::INTERNAL_SAMPLE_RATE_HZ as f32;
+        let sample = sanitize_sample((2.0 * PI * freq_hz * t).sin() * CHIME_PEAK_AMP * attack * release);
+        self.chime_frame_idx = idx + 1;
+        if self.chime_frame_idx >= TOTAL_CHIME_FRAMES {
+            self.chime_active = false;
+            self.chime_frame_idx = 0;
+        }
+        sample
     }
 
     pub fn set_denoiser_enabled(&mut self, enabled: bool) {
@@ -541,22 +608,27 @@ impl AudioMixer {
                     muted,
                 } => {
                     let lin = db_to_linear(gain_db);
+                    let mute_lin = if muted { 0.0 } else { 1.0 };
                     match bus {
                         BusId::Mic => {
                             self.mic_gain.set_target(lin);
                             self.mic_muted = muted;
+                            self.mic_mute_gain.set_target(mute_lin);
                         }
                         BusId::Ambience => {
                             self.ambience_gain.set_target(lin);
                             self.ambience_muted = muted;
+                            self.ambience_mute_gain.set_target(mute_lin);
                         }
                         BusId::Sfx => {
                             self.sfx_gain.set_target(lin);
                             self.sfx_muted = muted;
+                            self.sfx_mute_gain.set_target(mute_lin);
                         }
                         BusId::Monitor => {
                             self.monitor_gain.set_target(lin);
                             self.monitor_muted = muted;
+                            self.monitor_mute_gain.set_target(mute_lin);
                         }
                     }
                 }
@@ -569,6 +641,11 @@ impl AudioMixer {
                 }
                 MixerCommand::SetMonitorSelfMicMuted { muted } => {
                     self.monitor_self_mic_muted = muted;
+                }
+                MixerCommand::PlayMonitorChime { ascending } => {
+                    self.chime_active = true;
+                    self.chime_ascending = ascending;
+                    self.chime_frame_idx = 0;
                 }
             }
         }
@@ -620,11 +697,8 @@ impl AudioMixer {
             for f in 0..chunk_frames {
                 let raw_mic = sanitize_sample(self.mic_mono_out.get(f).copied().unwrap_or(0.0));
                 let mic_g = self.mic_gain.next_sample();
-                let mic_s = if self.mic_muted {
-                    0.0
-                } else {
-                    sanitize_sample(raw_mic * mic_g)
-                };
+                let mic_mute_g = self.mic_mute_gain.next_sample();
+                let mic_s = sanitize_sample(raw_mic * mic_g * mic_mute_g);
                 mic_peak = mic_peak.max(mic_s.abs());
 
                 // Speech Envelope Detector -> Sidechain Auto-Ducking (-10 dB).
@@ -683,24 +757,17 @@ impl AudioMixer {
                 }
 
                 let amb_g = self.ambience_gain.next_sample();
+                let amb_mute_g = self.ambience_mute_gain.next_sample();
                 let sfx_g = self.sfx_gain.next_sample();
+                let sfx_mute_g = self.sfx_mute_gain.next_sample();
                 let mon_g = self.monitor_gain.next_sample();
+                let mon_mute_g = self.monitor_mute_gain.next_sample();
 
-                if self.ambience_muted {
-                    amb_l = 0.0;
-                    amb_r = 0.0;
-                } else {
-                    amb_l = sanitize_sample(amb_l * amb_g * duck_g);
-                    amb_r = sanitize_sample(amb_r * amb_g * duck_g);
-                }
+                amb_l = sanitize_sample(amb_l * amb_g * duck_g * amb_mute_g);
+                amb_r = sanitize_sample(amb_r * amb_g * duck_g * amb_mute_g);
 
-                if self.sfx_muted {
-                    sfx_l = 0.0;
-                    sfx_r = 0.0;
-                } else {
-                    sfx_l = sanitize_sample(sfx_l * sfx_g);
-                    sfx_r = sanitize_sample(sfx_r * sfx_g);
-                }
+                sfx_l = sanitize_sample(sfx_l * sfx_g * sfx_mute_g);
+                sfx_r = sanitize_sample(sfx_r * sfx_g * sfx_mute_g);
 
                 amb_peak_l = amb_peak_l.max(amb_l.abs());
                 amb_peak_r = amb_peak_r.max(amb_r.abs());
@@ -710,19 +777,16 @@ impl AudioMixer {
                 let vmic_l = brickwall_limit(mic_s + amb_l + sfx_l);
                 let vmic_r = brickwall_limit(mic_s + amb_r + sfx_r);
 
-                let (mon_l, mon_r) = if self.monitor_muted {
-                    (0.0, 0.0)
+                let chime_s = self.next_monitor_chime_sample();
+                let mon_mic = if self.monitor_self_mic_muted {
+                    0.0
                 } else {
-                    let mon_mic = if self.monitor_self_mic_muted {
-                        0.0
-                    } else {
-                        mic_s
-                    };
-                    (
-                        brickwall_limit((mon_mic + amb_l + sfx_l) * mon_g),
-                        brickwall_limit((mon_mic + amb_r + sfx_r) * mon_g),
-                    )
+                    mic_s
                 };
+                let (mon_l, mon_r) = (
+                    brickwall_limit((mon_mic + amb_l + sfx_l + chime_s) * mon_g * mon_mute_g),
+                    brickwall_limit((mon_mic + amb_r + sfx_r + chime_s) * mon_g * mon_mute_g),
+                );
 
                 mon_peak_l = mon_peak_l.max(mon_l.abs());
                 mon_peak_r = mon_peak_r.max(mon_r.abs());
@@ -1029,5 +1093,51 @@ mod tests {
         assert_eq!(ctrl.telemetry.active_voices.load(Ordering::Acquire), 16);
         let max_out = vmic.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
         assert!(max_out <= BRICKWALL_CEILING_LINEAR + 1e-4);
+    }
+
+    #[test]
+    fn monitor_chime_routes_strictly_to_local_monitor_and_never_virtual_mic() {
+        let (mut mixer, mut ctrl) = AudioMixer::new_pair();
+        mixer.set_denoiser_enabled(false);
+
+        let frames = 4096;
+        let mic = vec![0.0_f32; frames * 2];
+        let mut vmic = vec![0.0_f32; frames * 2];
+        let mut mon = vec![0.0_f32; frames * 2];
+
+        // Trigger ascending ON chime and verify Virtual Mic remains exact 0.0 while Monitor plays.
+        ctrl.cmd_tx
+            .try_push(MixerCommand::PlayMonitorChime { ascending: true })
+            .ok();
+        mixer.process_block(&mic, &mut vmic, &mut mon);
+
+        let max_vmic_on = vmic.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert_eq!(
+            max_vmic_on, 0.0,
+            "toggle chime must NEVER leak into Virtual Mic Out"
+        );
+        assert!(
+            rms(&mon) > 0.01,
+            "ascending toggle chime must play on Local Monitor Out"
+        );
+        assert_eq!(
+            ctrl.telemetry.active_voices.load(Ordering::Acquire),
+            0,
+            "monitor chime must not count as a soundboard pad voice"
+        );
+
+        // Drain the rest of the 140 ms chime so monitor returns to silence.
+        mixer.process_block(&mic, &mut vmic, &mut mon);
+        mixer.process_block(&mic, &mut vmic, &mut mon);
+        assert!(rms(&mon) < 1e-6);
+
+        // Trigger descending OFF chime and confirm same strict isolation.
+        ctrl.cmd_tx
+            .try_push(MixerCommand::PlayMonitorChime { ascending: false })
+            .ok();
+        mixer.process_block(&mic, &mut vmic, &mut mon);
+        let max_vmic_off = vmic.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert_eq!(max_vmic_off, 0.0);
+        assert!(rms(&mon) > 0.01);
     }
 }

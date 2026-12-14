@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ViewStateBanner } from '@klipdeck/shared-ui';
+import { ViewStateBanner, usePrefersReducedMotion } from '@klipdeck/shared-ui';
 import type { ClipFlowStatus, ClipPreviewData } from '../hooks/useDeckSocket';
+import { triggerTactileHaptic } from '../utils/haptics';
 import {
   clampTrimRange,
   computeMinGapMs,
@@ -37,11 +38,14 @@ export const LiveClipperTrim = memo(function LiveClipperTrim({
   onSaveAndPlay,
   onClose,
 }: LiveClipperTrimProps) {
+  const prefersReducedMotion = usePrefersReducedMotion();
   const [startMs, setStartMs] = useState(0);
   const [endMs, setEndMs] = useState(10000);
   const [title, setTitle] = useState('Friend Clip');
 
   const trackRef = useRef<HTMLDivElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
   const activeHandleRef = useRef<{ pointerId: number; handle: 'start' | 'end' } | null>(null);
 
   const durationMs = clipPreview?.durationMs ?? 0;
@@ -49,6 +53,27 @@ export const LiveClipperTrim = memo(function LiveClipperTrim({
     () => normalizeWaveform120(clipPreview?.peakWaveform ?? []),
     [clipPreview?.peakWaveform],
   );
+
+  useEffect(() => {
+    if (!isOpen) return;
+    returnFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeBtnRef.current?.focus();
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      returnFocusRef.current?.focus();
+      returnFocusRef.current = null;
+    };
+  }, [isOpen, onClose]);
 
   useEffect(() => {
     if (!clipPreview) return;
@@ -147,9 +172,15 @@ export const LiveClipperTrim = memo(function LiveClipperTrim({
     [durationMs, startMs],
   );
 
+  const handleRetryClick = useCallback(() => {
+    triggerTactileHaptic(10, prefersReducedMotion);
+    onRetrySnapshot();
+  }, [onRetrySnapshot, prefersReducedMotion]);
+
   const handleSubmit = useCallback(
     (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault();
+      triggerTactileHaptic(14, prefersReducedMotion);
       const clamped = clampTrimRange(startMs, endMs, durationMs);
       onSaveAndPlay({
         startMs: clamped.startMs,
@@ -158,7 +189,16 @@ export const LiveClipperTrim = memo(function LiveClipperTrim({
         boardId: activeBoardId,
       });
     },
-    [activeBoardId, durationMs, endMs, onSaveAndPlay, startMs, title],
+    [activeBoardId, durationMs, endMs, onSaveAndPlay, prefersReducedMotion, startMs, title],
+  );
+
+  const handleBackdropClick = useCallback(
+    (event: React.MouseEvent<HTMLDivElement>) => {
+      if (event.target === event.currentTarget) {
+        onClose();
+      }
+    },
+    [onClose],
   );
 
   if (!isOpen) return null;
@@ -175,21 +215,27 @@ export const LiveClipperTrim = memo(function LiveClipperTrim({
       role="dialog"
       aria-modal="true"
       aria-labelledby="live-clipper-heading"
+      onClick={handleBackdropClick}
     >
       <div className={styles.sheet}>
         <div className={styles.header}>
           <div className={styles.titleGroup}>
-            <span className={styles.eyebrow}>3-Tap Live Friend Clipper</span>
             <h2 id="live-clipper-heading" className={styles.heading}>
               {status === 'saving'
-                ? 'Saving & Triggering Pad…'
+                ? 'Saving & Playing Clip…'
                 : effectiveViewState === 'loading'
                   ? 'Capturing Last 10s…'
                   : 'Trim & Trigger Clip'}
             </h2>
           </div>
 
-          <button type="button" className={styles.closeBtn} onClick={onClose}>
+          <button
+            ref={closeBtnRef}
+            type="button"
+            className={styles.closeBtn}
+            aria-label="Close clipper"
+            onClick={onClose}
+          >
             Close
           </button>
         </div>
@@ -207,8 +253,8 @@ export const LiveClipperTrim = memo(function LiveClipperTrim({
             </div>
             <p className={styles.loadingStatus}>
               {status === 'saving'
-                ? 'Exporting 48 kHz WAV, normalizing -14.0 LUFS, and firing pad…'
-                : 'Draining lock-free 30s loopback ring buffer…'}
+                ? 'Normalizing clip to -14.0 LUFS and triggering pad…'
+                : 'Reading 30s loopback buffer from KlipDeck Desktop…'}
             </p>
           </>
         ) : effectiveViewState === 'empty' ? (
@@ -216,24 +262,24 @@ export const LiveClipperTrim = memo(function LiveClipperTrim({
             state="empty"
             compact
             title="No Loopback Audio Buffered"
-            description="Play voice or game audio through KlipDeck's 30s rolling buffer first, then request a 10s snapshot."
-            primaryActionLabel="Re-clip 10s"
+            description="Play voice or game audio through KlipDeck for a few seconds, then capture a 10s clip."
+            primaryActionLabel="Capture 10s"
             secondaryActionLabel="Close"
-            onPrimaryAction={onRetrySnapshot}
+            onPrimaryAction={handleRetryClick}
             onSecondaryAction={onClose}
           />
         ) : effectiveViewState === 'error' ? (
           <ViewStateBanner
             state="error"
             compact
-            title="Live Clipper Failed"
+            title="Unable to Capture Clip"
             description={
               errorMessage ??
-              'Unable to capture or save the loopback clip. Check desktop WebSocket link and retry.'
+              'Unable to capture or save the loopback clip. Check your desktop connection and try again.'
             }
-            primaryActionLabel="Retry Snapshot"
+            primaryActionLabel="Retry Capture"
             secondaryActionLabel="Close"
-            onPrimaryAction={onRetrySnapshot}
+            onPrimaryAction={handleRetryClick}
             onSecondaryAction={onClose}
           />
         ) : (
@@ -242,16 +288,19 @@ export const LiveClipperTrim = memo(function LiveClipperTrim({
               <div className={styles.telemetryCell}>
                 <span className={styles.telemetryLabel}>In</span>
                 <span className={styles.telemetryValue}>{formatSecondsMs(startMs)}</span>
+                <span className={styles.telemetryMs}>{Math.round(startMs)} ms</span>
               </div>
               <div className={styles.telemetryCell}>
                 <span className={styles.telemetryLabel}>Selected</span>
                 <span className={`${styles.telemetryValue} ${styles.telemetryAccent}`}>
                   {formatSecondsMs(selectedDurationMs)}
                 </span>
+                <span className={styles.telemetryMs}>{Math.round(selectedDurationMs)} ms</span>
               </div>
               <div className={styles.telemetryCell}>
                 <span className={styles.telemetryLabel}>Out</span>
                 <span className={styles.telemetryValue}>{formatSecondsMs(endMs)}</span>
+                <span className={styles.telemetryMs}>{Math.round(endMs)} ms</span>
               </div>
             </div>
 
@@ -353,7 +402,9 @@ export const LiveClipperTrim = memo(function LiveClipperTrim({
               </div>
               <input
                 id="clipper-pad-title"
+                name="clipTitle"
                 type="text"
+                autoComplete="off"
                 className={styles.titleInput}
                 maxLength={60}
                 value={title}
@@ -363,7 +414,7 @@ export const LiveClipperTrim = memo(function LiveClipperTrim({
             </div>
 
             <div className={styles.actionRow}>
-              <button type="button" className={styles.secondaryBtn} onClick={onRetrySnapshot}>
+              <button type="button" className={styles.secondaryBtn} onClick={handleRetryClick}>
                 Re-clip 10s
               </button>
               <button

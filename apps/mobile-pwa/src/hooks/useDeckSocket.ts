@@ -9,6 +9,7 @@ import type {
   SoundPad,
   WatchdogState,
 } from '@klipdeck/shared-ui';
+import { triggerTactileHaptic } from '../utils/haptics';
 
 export const SESSION_TOKEN_STORAGE_KEY = 'klipdeck_session_token';
 export const HEARTBEAT_CHECK_INTERVAL_MS = 5000;
@@ -182,22 +183,13 @@ function mapActivePadsToRuntime(
   return next;
 }
 
-function triggerHaptic(pattern: number | number[]): void {
-  try {
-    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-      navigator.vibrate(pattern);
-    }
-  } catch {
-    // Ignore unsupported / blocked vibration calls
-  }
-}
-
 export interface UseDeckSocketOptions {
   enabled?: boolean;
 }
 
 export interface UseDeckSocketResult {
   connectionStatus: SocketConnectionStatus;
+  isOffline: boolean;
   hasSyncedOnce: boolean;
   profiles: BoardProfile[];
   activeProfileId: string;
@@ -238,6 +230,10 @@ export function useDeckSocket(options: UseDeckSocketOptions = {}): UseDeckSocket
       typeof window !== 'undefined' ? window.sessionStorage : null,
     );
     return token ? 'connecting' : 'no_token';
+  });
+  const [isOffline, setIsOffline] = useState<boolean>(() => {
+    if (!enabled || typeof navigator === 'undefined') return false;
+    return navigator.onLine === false;
   });
   const [hasSyncedOnce, setHasSyncedOnce] = useState(false);
   const [profiles, setProfiles] = useState<BoardProfile[]>([]);
@@ -337,7 +333,6 @@ export function useDeckSocket(options: UseDeckSocketOptions = {}): UseDeckSocket
     (padId: string) => {
       // Dispatch immediately for <15 ms audio trigger latency before any UI state work
       sendCommand({ type: 'TriggerPad', pad_id: padId });
-      triggerHaptic(12);
 
       const now = performance.now();
       let targetChoke: string | undefined;
@@ -420,7 +415,6 @@ export function useDeckSocket(options: UseDeckSocketOptions = {}): UseDeckSocket
 
   const panicStopAll = useCallback(() => {
     sendCommand({ type: 'PanicStopAll' });
-    triggerHaptic([20, 30, 20]);
     setPadRuntime((prev) => {
       const next: Record<string, MobilePadRuntime> = {};
       for (const [id, entry] of Object.entries(prev)) {
@@ -584,6 +578,7 @@ export function useDeckSocket(options: UseDeckSocketOptions = {}): UseDeckSocket
         }
         reconnectAttemptRef.current = 0;
         lastMessageAtRef.current = Date.now();
+        setIsOffline(false);
         setConnectionStatus('connected');
         void requestWakeLock();
       };
@@ -632,7 +627,7 @@ export function useDeckSocket(options: UseDeckSocketOptions = {}): UseDeckSocket
 
                 // Tap 3 completion: trigger new pad immediately after StateSync arrival
                 sendCommand({ type: 'TriggerPad', pad_id: savedPad.id });
-                triggerHaptic(12);
+                triggerTactileHaptic(12);
                 setPadRuntime((prev) => ({
                   ...prev,
                   [savedPad.id]: {
@@ -778,11 +773,13 @@ export function useDeckSocket(options: UseDeckSocketOptions = {}): UseDeckSocket
     };
 
     const handleOnline = () => {
+      setIsOffline(false);
       reconnectAttemptRef.current = 0;
       connectSocket(true);
     };
 
     const handleOffline = () => {
+      setIsOffline(true);
       setConnectionStatus('reconnecting');
     };
 
@@ -813,6 +810,7 @@ export function useDeckSocket(options: UseDeckSocketOptions = {}): UseDeckSocket
 
   return {
     connectionStatus,
+    isOffline,
     hasSyncedOnce,
     profiles,
     activeProfileId,

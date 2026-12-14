@@ -11,7 +11,7 @@ export interface FaderSliderProps {
   muted: boolean;
   solo?: boolean;
   showSolo?: boolean;
-  accent?: 'primary' | 'ambience' | 'success' | 'neutral';
+  accent?: 'primary' | 'ambience' | 'success' | 'neutral' | 'mic' | 'sfx' | 'monitor';
   compact?: boolean;
   duckOffsetDb?: number;
   peakDbL?: number;
@@ -134,13 +134,13 @@ export const FaderSlider = memo(function FaderSlider({
 
   const fillClass = muted
     ? styles.fillMuted
-    : accent === 'ambience'
-      ? styles.fillAmbience
-      : accent === 'success'
-        ? styles.fillSuccess
-        : accent === 'neutral'
-          ? styles.fillNeutral
-          : styles.fillPrimary;
+    : accent === 'mic' || accent === 'success' || (accent === 'primary' && id === 'mic')
+      ? styles.fillMic
+      : accent === 'ambience'
+        ? styles.fillAmbience
+        : accent === 'monitor' || accent === 'neutral'
+          ? styles.fillMonitor
+          : styles.fillSfx;
 
   return (
     <div className={`${styles.strip} ${compact ? styles.compact : ''}`}>
@@ -221,6 +221,8 @@ export const FaderSlider = memo(function FaderSlider({
           className={`${styles.toggleBtn} ${muted ? styles.muteActive : ''}`}
           aria-pressed={muted}
           aria-label={`${muted ? 'Unmute' : 'Mute'} ${label}`}
+          data-muted={muted ? 'true' : 'false'}
+          onPointerDown={(event) => event.stopPropagation()}
           onClick={() => onToggleMute?.(id)}
         >
           MUTE
@@ -231,6 +233,7 @@ export const FaderSlider = memo(function FaderSlider({
             className={`${styles.toggleBtn} ${solo ? styles.soloActive : ''}`}
             aria-pressed={solo}
             aria-label={`${solo ? 'Disable solo' : 'Solo'} ${label}`}
+            onPointerDown={(event) => event.stopPropagation()}
             onClick={() => onToggleSolo?.(id)}
           >
             SOLO

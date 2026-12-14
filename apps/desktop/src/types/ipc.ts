@@ -38,6 +38,12 @@ export interface AdbBridgeReport {
   message: string;
 }
 
+export interface PairedDeviceInfo {
+  device_id: string;
+  label: string;
+  created_at_ms: number;
+}
+
 export interface PairingInfoDto {
   port: number;
   token: string;
@@ -51,6 +57,8 @@ export interface PairingInfoDto {
   active_clients: number;
   adb_status: AdbBridgeStatus;
   adb_message: string;
+  token_consumed: boolean;
+  paired_devices: PairedDeviceInfo[];
 }
 
 export type PreviewMode = 'loading' | 'empty' | 'error' | 'demo';

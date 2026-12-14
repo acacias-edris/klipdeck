@@ -1998,10 +1998,6 @@ export function DeckStudio({ previewMode = null }: DeckStudioProps) {
             <div className={styles.padGrid}>
               {filteredPads.map((pad) => {
                 const runtime = activePads[pad.id];
-                const effectiveLufs =
-                  Math.abs(pad.measured_lufs + pad.lufs_gain_db + 14.0) <= 0.5
-                    ? -14.0
-                    : pad.measured_lufs;
                 return (
                   <div
                     key={pad.id}
@@ -2022,7 +2018,8 @@ export function DeckStudio({ previewMode = null }: DeckStudioProps) {
                       mode={pad.mode}
                       bus={pad.bus}
                       category={pad.category}
-                      lufs={effectiveLufs}
+                      lufs={pad.measured_lufs}
+                      lufsGainDb={pad.lufs_gain_db}
                       durationSec={pad.duration_ms / 1000}
                       peaks={pad.peak_waveform}
                       hotkey={pad.hotkey}

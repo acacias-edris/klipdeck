@@ -74,6 +74,64 @@ export const DEFAULT_AUDIO_HEALTH: AudioHealthState = {
   sampleRateHz: 48000,
 };
 
+export function stripUrlQueryToken(
+  locationLike: Pick<Location, 'pathname' | 'search' | 'hash'>,
+): { urlToken: string | null; cleanRelativeUrl: string } {
+  try {
+    const params = new URLSearchParams(locationLike.search);
+    const urlToken = params.get('token')?.trim() || null;
+    if (params.has('token')) {
+      params.delete('token');
+    }
+    const remaining = params.toString();
+    const cleanRelativeUrl = `${locationLike.pathname}${remaining ? `?${remaining}` : ''}${locationLike.hash}`;
+    return { urlToken, cleanRelativeUrl };
+  } catch {
+    return {
+      urlToken: null,
+      cleanRelativeUrl: `${locationLike.pathname}${locationLike.hash}`,
+    };
+  }
+}
+
+export async function exchangeBootstrapToken(
+  bootstrapToken: string,
+  storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null,
+  fetchImpl: typeof fetch = fetch,
+): Promise<string | null> {
+  try {
+    const response = await fetchImpl('/api/pair/verify', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ token: bootstrapToken }),
+    });
+    if (!response.ok) {
+      try {
+        storage?.removeItem?.(SESSION_TOKEN_STORAGE_KEY);
+      } catch {
+        // Ignore storage errors
+      }
+      return null;
+    }
+    const payload = (await response.json()) as { verified?: boolean; token?: string };
+    const perDeviceToken = payload?.token?.trim();
+    if (perDeviceToken) {
+      try {
+        storage?.setItem(SESSION_TOKEN_STORAGE_KEY, perDeviceToken);
+      } catch {
+        // Ignore storage quota / privacy mode failures
+      }
+      return perDeviceToken;
+    }
+  } catch {
+    // Fall back to existing token if transient network error occurs during verify
+  }
+  return null;
+}
+
 export function resolveSessionToken(
   search: string,
   storage?: Pick<Storage, 'getItem' | 'setItem'> | null,
@@ -261,6 +319,7 @@ export function useDeckSocket(options: UseDeckSocketOptions = {}): UseDeckSocket
   const lastMessageAtRef = useRef<number>(Date.now());
   const disposedRef = useRef(false);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
+  const pairingExchangeRef = useRef<Promise<string | null> | null>(null);
 
   const clipTimeoutRef = useRef<number | null>(null);
   const pendingSavePlayRef = useRef<PendingSavePlayIntent | null>(null);
@@ -544,10 +603,37 @@ export function useDeckSocket(options: UseDeckSocketOptions = {}): UseDeckSocket
   }, [clearClipTimeout]);
 
   const connectSocket = useCallback(
-    (forceFresh = false) => {
+    async (forceFresh = false) => {
       if (!enabled || disposedRef.current) return;
 
-      const token = resolveSessionToken(window.location.search, window.sessionStorage);
+      const { urlToken, cleanRelativeUrl } = stripUrlQueryToken(window.location);
+      if (urlToken) {
+        try {
+          window.history.replaceState({}, '', cleanRelativeUrl);
+        } catch {
+          // Ignore History API restrictions
+        }
+        if (!pairingExchangeRef.current) {
+          pairingExchangeRef.current = exchangeBootstrapToken(
+            urlToken,
+            window.sessionStorage,
+          ).finally(() => {
+            pairingExchangeRef.current = null;
+          });
+        }
+        const exchanged = await pairingExchangeRef.current;
+        if (disposedRef.current) return;
+        if (exchanged) {
+          tokenRef.current = exchanged;
+        } else {
+          tokenRef.current = null;
+          setConnectionStatus('no_token');
+          return;
+        }
+      }
+
+      const token =
+        tokenRef.current ?? resolveSessionToken(window.location.search, window.sessionStorage);
       tokenRef.current = token;
       if (!token) {
         setConnectionStatus('no_token');
@@ -728,7 +814,7 @@ export function useDeckSocket(options: UseDeckSocketOptions = {}): UseDeckSocket
         setConnectionStatus(attempt >= 2 ? 'error' : 'reconnecting');
 
         reconnectTimerRef.current = window.setTimeout(() => {
-          connectSocket(false);
+          void connectSocket(false);
         }, delayMs);
       };
 
@@ -751,13 +837,13 @@ export function useDeckSocket(options: UseDeckSocketOptions = {}): UseDeckSocket
 
   const reconnectNow = useCallback(() => {
     reconnectAttemptRef.current = 0;
-    connectSocket(true);
+    void connectSocket(true);
   }, [connectSocket]);
 
   useEffect(() => {
     if (!enabled) return;
     disposedRef.current = false;
-    connectSocket(false);
+    void connectSocket(false);
     void requestWakeLock();
 
     const handleVisibilityChange = () => {
@@ -768,14 +854,14 @@ export function useDeckSocket(options: UseDeckSocketOptions = {}): UseDeckSocket
       const ws = wsRef.current;
       const stale = Date.now() - lastMessageAtRef.current > VISIBILITY_RESYNC_THRESHOLD_MS;
       if (!ws || ws.readyState !== WebSocket.OPEN || stale) {
-        connectSocket(true);
+        void connectSocket(true);
       }
     };
 
     const handleOnline = () => {
       setIsOffline(false);
       reconnectAttemptRef.current = 0;
-      connectSocket(true);
+      void connectSocket(true);
     };
 
     const handleOffline = () => {

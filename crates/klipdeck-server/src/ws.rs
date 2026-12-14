@@ -1,8 +1,9 @@
 //! Bidirectional WebSocket hub, lock-free mixer command dispatch, 20 Hz VU meter
 //! broadcaster, and 5-second Ping/Pong heartbeat cleanup.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -10,19 +11,23 @@ use axum::extract::ws::{Message, WebSocket};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use klipdeck_audio::backend::{CallbackWatchdog, SilentZeroDetector};
+use klipdeck_audio::decoder::{start_tail_stream, CachedClipHeader, TailStreamHandle};
 use klipdeck_audio::mixer::{
-    hash_id, linear_to_db, MixerCommand, MixerTelemetry, TriggerVoicePayload,
+    hash_id, linear_to_db, sanitize_bus_gain_db, sanitize_ducking_db, MixerCommand,
+    MixerTelemetry, TriggerVoicePayload, DEFAULT_DUCKING_DB,
 };
 use klipdeck_core::protocol::{
     BoardProfile, BusGainState, BusId, BusVuLevel, ClientCommand, PadBus, PadRuntimeState,
     PlayMode, ServerEvent, WatchdogState,
 };
-use ringbuf::traits::Producer as _;
-use ringbuf::HeapProd;
+use ringbuf::traits::{Producer as _, Split as _};
+use ringbuf::{HeapCons, HeapProd, HeapRb};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::{interval, Instant, MissedTickBehavior};
 use tracing::{debug, warn};
+
+use crate::discovery::{constant_time_token_eq, generate_session_token};
 
 /// 20 Hz VU meter broadcast cadence (50 ms).
 pub const VU_BROADCAST_INTERVAL: Duration = Duration::from_millis(50);
@@ -54,8 +59,27 @@ pub struct RegisteredPadVoice {
     pub mode: PlayMode,
     pub gain_linear: f32,
     pub header_interleaved: Arc<[f32]>,
+    pub total_frames: u64,
+    pub source_path: Option<PathBuf>,
     pub loop_start_frame: Option<usize>,
     pub loop_end_frame: Option<usize>,
+}
+
+/// Active paired mobile session stored server-side (per-device credential for S1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedDeviceSession {
+    pub device_id: String,
+    pub label: String,
+    pub token: String,
+    pub created_at_ms: u64,
+}
+
+/// Public paired-device metadata exposed to Desktop UI without exposing secret tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedDeviceInfo {
+    pub device_id: String,
+    pub label: String,
+    pub created_at_ms: u64,
 }
 
 /// Snapshot of state sent immediately on WebSocket connection (`ServerEvent::StateSync`).
@@ -170,6 +194,10 @@ impl AudioHealthSnapshot {
 /// `ringbuf::HeapCons<MixerCommand>`.
 pub struct ServerState {
     pub session_token: String,
+    pub pairing_bootstrap_token: RwLock<Option<String>>,
+    pub paired_devices: RwLock<HashMap<String, PairedDeviceSession>>,
+    pub session_revoke_tx: watch::Sender<u64>,
+    pub allowed_hosts: RwLock<HashSet<String>>,
     pub bound_port: AtomicU16,
     pub active_clients: AtomicUsize,
     pub upload_dir: std::path::PathBuf,
@@ -188,6 +216,7 @@ pub struct ServerState {
     pub health_snapshot: RwLock<AudioHealthSnapshot>,
     pub clip_waveforms: RwLock<HashMap<String, ClipWaveformSnapshot>>,
     pub pad_voices: RwLock<HashMap<String, RegisteredPadVoice>>,
+    pub active_ws_tails: std::sync::Mutex<Vec<TailStreamHandle>>,
 }
 
 impl ServerState {
@@ -197,6 +226,136 @@ impl ServerState {
 
     pub fn port(&self) -> u16 {
         self.bound_port.load(Ordering::Acquire)
+    }
+
+    /// Returns the currently active one-time pairing bootstrap token, if unconsumed.
+    pub fn current_pairing_token(&self) -> Option<String> {
+        self.pairing_bootstrap_token
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Rotates the one-time QR pairing bootstrap token (e.g. whenever Pair Phone opens)
+    /// without invalidating already-paired per-device cookies/sessions.
+    pub fn rotate_pairing_token(&self) -> Option<String> {
+        let next = generate_session_token().ok()?;
+        if let Ok(mut guard) = self.pairing_bootstrap_token.write() {
+            *guard = Some(next.clone());
+        }
+        Some(next)
+    }
+
+    /// Validates whether `candidate` matches an unrevoked per-device token or an unconsumed bootstrap QR token.
+    pub fn is_token_valid(&self, candidate: &str) -> bool {
+        if let Ok(devices) = self.paired_devices.read() {
+            for dev in devices.values() {
+                if constant_time_token_eq(&dev.token, candidate) {
+                    return true;
+                }
+            }
+        }
+        if let Ok(boot) = self.pairing_bootstrap_token.read() {
+            if let Some(ref btok) = *boot {
+                if constant_time_token_eq(btok, candidate) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Exchanges a one-time pairing bootstrap token (or already-paired device token) for a
+    /// persistent per-device credential + `PairedDeviceSession`.
+    pub fn exchange_pairing_token(
+        &self,
+        candidate: &str,
+        device_label: &str,
+    ) -> Option<PairedDeviceSession> {
+        if let Ok(devices) = self.paired_devices.read() {
+            for dev in devices.values() {
+                if constant_time_token_eq(&dev.token, candidate) {
+                    return Some(dev.clone());
+                }
+            }
+        }
+
+        let matched_bootstrap = {
+            let mut guard = self.pairing_bootstrap_token.write().ok()?;
+            match guard.as_deref() {
+                Some(btok) if constant_time_token_eq(btok, candidate) => {
+                    *guard = None; // One-time QR exchange: invalidate bootstrap token once redeemed.
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !matched_bootstrap {
+            return None;
+        }
+
+        let per_device_token = generate_session_token().ok()?;
+        static DEVICE_COUNTER: AtomicU64 = AtomicU64::new(1);
+        let seq = DEVICE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
+            .unwrap_or(0);
+        let clean_label = if device_label.trim().is_empty() {
+            format!("Phone #{seq}")
+        } else {
+            device_label.chars().take(48).collect()
+        };
+        let session = PairedDeviceSession {
+            device_id: format!("dev-{seq}"),
+            label: clean_label,
+            token: per_device_token,
+            created_at_ms: now_ms,
+        };
+        if let Ok(mut devices) = self.paired_devices.write() {
+            devices.insert(session.device_id.clone(), session.clone());
+        }
+        Some(session)
+    }
+
+    pub fn list_paired_devices(&self) -> Vec<PairedDeviceInfo> {
+        let Ok(devices) = self.paired_devices.read() else {
+            return Vec::new();
+        };
+        let mut out: Vec<PairedDeviceInfo> = devices
+            .values()
+            .map(|d| PairedDeviceInfo {
+                device_id: d.device_id.clone(),
+                label: d.label.clone(),
+                created_at_ms: d.created_at_ms,
+            })
+            .collect();
+        out.sort_by_key(|d| d.created_at_ms);
+        out
+    }
+
+    pub fn revoke_paired_device(&self, device_id: &str) -> bool {
+        let removed = self
+            .paired_devices
+            .write()
+            .map(|mut map| map.remove(device_id).is_some())
+            .unwrap_or(false);
+        if removed {
+            let next_epoch = self.session_revoke_tx.borrow().wrapping_add(1);
+            let _ = self.session_revoke_tx.send(next_epoch);
+        }
+        removed
+    }
+
+    pub fn is_allowed_host(&self, host_only: &str) -> bool {
+        let norm = host_only.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return false;
+        }
+        self.allowed_hosts
+            .read()
+            .map(|set| set.contains(&norm))
+            .unwrap_or(false)
     }
 
     /// Reads current audio health combining live lock-free atomics (if attached) with metadata.
@@ -223,14 +382,56 @@ impl ServerState {
 
     /// Dispatches a decoded `ClientCommand` into the lock-free audio pipeline (<5 ms, zero audio locks).
     pub fn dispatch_client_command(&self, cmd: ClientCommand) {
+        // R8: Reject non-finite gain/ducking payloads from untrusted network inputs.
+        let sanitized_cmd = match cmd {
+            ClientCommand::SetBusGain {
+                bus,
+                gain_db,
+                muted,
+            } => {
+                if !gain_db.is_finite() {
+                    warn!("rejected non-finite WS SetBusGain gain_db");
+                    return;
+                }
+                ClientCommand::SetBusGain {
+                    bus,
+                    gain_db: sanitize_bus_gain_db(gain_db),
+                    muted,
+                }
+            }
+            ClientCommand::SetAutoDucking {
+                enabled,
+                attenuation_db,
+            } => {
+                if let Some(att) = attenuation_db {
+                    if !att.is_finite() {
+                        warn!("rejected non-finite WS SetAutoDucking attenuation_db");
+                        return;
+                    }
+                }
+                ClientCommand::SetAutoDucking {
+                    enabled,
+                    attenuation_db: Some(sanitize_ducking_db(
+                        attenuation_db.unwrap_or(DEFAULT_DUCKING_DB),
+                    )),
+                }
+            }
+            other => other,
+        };
+
+        // R9: Set dedicated atomic panic flag immediately so trigger bursts cannot swallow PanicStopAll.
+        if matches!(sanitized_cmd, ClientCommand::PanicStopAll) {
+            self.telemetry.panic_requested.store(true, Ordering::Release);
+        }
+
         // 1. Non-blocking push to M5/host command consumer (`try_send` is lock-free).
-        if let Err(err) = self.client_cmd_tx.try_send(cmd.clone()) {
+        if let Err(err) = self.client_cmd_tx.try_send(sanitized_cmd.clone()) {
             warn!("client command queue full or closed: {err}");
         }
 
         // 2. Immediate lock-free translation to `MixerCommand` when a mixer channel is attached.
         if let Some(mixer_tx) = &self.mixer_cmd_tx {
-            match &cmd {
+            match &sanitized_cmd {
                 ClientCommand::TriggerPad { pad_id } => {
                     let voice = self
                         .pad_voices
@@ -238,6 +439,36 @@ impl ServerState {
                         .ok()
                         .and_then(|map| map.get(pad_id).cloned());
                     if let Some(v) = voice {
+                        let header_frames = (v.header_interleaved.len() / 2) as u64;
+                        let mut tail_consumer: Option<HeapCons<f32>> = None;
+                        let mut tail_finished: Option<Arc<AtomicBool>> = None;
+                        if let Some(ref src_path) = v.source_path {
+                            if v.total_frames > header_frames {
+                                let hdr_meta = CachedClipHeader {
+                                    header_interleaved: Arc::clone(&v.header_interleaved),
+                                    total_frames: v.total_frames,
+                                    source_sample_rate: klipdeck_audio::INTERNAL_SAMPLE_RATE_HZ,
+                                    source_channels: klipdeck_audio::INTERNAL_CHANNELS,
+                                    measured_lufs: -14.0,
+                                    lufs_gain_db: 0.0,
+                                    duration_ms: 0,
+                                    peak_waveform: Vec::new(),
+                                    source_path: src_path.clone(),
+                                };
+                                if let Ok(mut tail_handle) = start_tail_stream(&hdr_meta) {
+                                    let (_, dummy_cons) = HeapRb::<f32>::new(1).split();
+                                    let real_cons =
+                                        std::mem::replace(&mut tail_handle.consumer, dummy_cons);
+                                    tail_finished = Some(Arc::clone(&tail_handle.finished));
+                                    tail_consumer = Some(real_cons);
+                                    if let Ok(mut tails) = self.active_ws_tails.lock() {
+                                        tails.retain(|t| !t.finished.load(Ordering::Acquire));
+                                        tails.push(tail_handle);
+                                    }
+                                }
+                            }
+                        }
+
                         let payload = TriggerVoicePayload {
                             pad_hash: hash_id(&v.pad_id),
                             choke_hash: v.choke_group.as_deref().map(hash_id),
@@ -245,7 +476,8 @@ impl ServerState {
                             mode: v.mode,
                             gain_linear: v.gain_linear,
                             header_interleaved: v.header_interleaved,
-                            tail_consumer: None,
+                            tail_consumer,
+                            tail_finished,
                             loop_start_frame: v.loop_start_frame,
                             loop_end_frame: v.loop_end_frame,
                         };
@@ -272,7 +504,7 @@ impl ServerState {
                 } => {
                     let _ = mixer_tx.try_send(MixerCommand::SetBusGain {
                         bus: *bus,
-                        gain_db: *gain_db,
+                        gain_db: sanitize_bus_gain_db(*gain_db),
                         muted: *muted,
                     });
                 }
@@ -282,8 +514,9 @@ impl ServerState {
                 } => {
                     let _ = mixer_tx.try_send(MixerCommand::SetAutoDucking {
                         enabled: *enabled,
-                        attenuation_db: attenuation_db
-                            .unwrap_or(klipdeck_audio::mixer::DEFAULT_DUCKING_DB),
+                        attenuation_db: sanitize_ducking_db(
+                            attenuation_db.unwrap_or(DEFAULT_DUCKING_DB),
+                        ),
                     });
                 }
                 ClientCommand::RequestClipSnapshot { .. }
@@ -293,7 +526,7 @@ impl ServerState {
 
         // 3. Keep the HTTP/WS `StateSyncSnapshot` coherent and broadcast if standalone mixer handles it.
         let mut updated_snapshot_event: Option<ServerEvent> = None;
-        match &cmd {
+        match &sanitized_cmd {
             ClientCommand::PanicStopAll => {
                 if let Ok(mut guard) = self.state_snapshot.write() {
                     guard.active_pads.clear();
@@ -476,9 +709,13 @@ pub fn spawn_vu_broadcaster(
     })
 }
 
-/// Handles a single authenticated WebSocket connection with bidirectional JSON streaming
-/// and 5-second Ping/Pong heartbeat cleanup.
-pub async fn handle_ws_connection(socket: WebSocket, state: Arc<ServerState>) {
+/// Handles a single authenticated WebSocket connection with bidirectional JSON streaming,
+/// per-device revocation enforcement, and 5-second Ping/Pong heartbeat cleanup.
+pub async fn handle_ws_connection(
+    socket: WebSocket,
+    state: Arc<ServerState>,
+    authenticated_token: Option<String>,
+) {
     state.active_clients.fetch_add(1, Ordering::AcqRel);
     let _client_guard = ActiveClientGuard {
         state: Arc::clone(&state),
@@ -486,6 +723,7 @@ pub async fn handle_ws_connection(socket: WebSocket, state: Arc<ServerState>) {
 
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut broadcast_rx = state.event_tx.subscribe();
+    let mut revoke_rx = state.session_revoke_tx.subscribe();
 
     // Send immediate StateSync + AudioHealthStatus snapshots to the newly connected client.
     let initial_sync = state
@@ -514,6 +752,16 @@ pub async fn handle_ws_connection(socket: WebSocket, state: Arc<ServerState>) {
 
     loop {
         tokio::select! {
+            _ = revoke_rx.changed() => {
+                if let Some(ref tok) = authenticated_token {
+                    if !state.is_token_valid(tok) {
+                        debug!("closing revoked WebSocket session");
+                        let _ = ws_tx.send(Message::Close(None)).await;
+                        break;
+                    }
+                }
+            }
+
             _ = heartbeat.tick() => {
                 if last_pong.elapsed() > state.heartbeat_timeout {
                     debug!("closing stale WebSocket client after heartbeat timeout");

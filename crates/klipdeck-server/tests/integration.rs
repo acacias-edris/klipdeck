@@ -180,6 +180,8 @@ async fn test_b_valid_token_upgrades_ws_and_dispatches_trigger_and_panic_to_mixe
         mode: PlayMode::OneShot,
         gain_linear: 1.0,
         header_interleaved: pcm,
+        total_frames: 48_000,
+        source_path: None,
         loop_start_frame: None,
         loop_end_frame: None,
     });
@@ -602,7 +604,7 @@ async fn test_e_qr_svg_token_checks_waveform_route_and_spa_assets() {
 
     let router = build_router(Arc::clone(handle.state()));
 
-    // Verify GET /api/health
+    // Verify unauthenticated GET /api/health returns ONLY {"status":"ok"} (no host device/VPN leak)
     let health_resp = router
         .clone()
         .oneshot(
@@ -623,7 +625,33 @@ async fn test_e_qr_svg_token_checks_waveform_route_and_spa_assets() {
         .to_bytes();
     let health_json: serde_json::Value = serde_json::from_slice(&health_body).expect("json");
     assert_eq!(health_json["status"], "ok");
-    assert_eq!(health_json["port"], handle.port());
+    assert!(health_json.get("port").is_none());
+    assert!(health_json.get("audio").is_none());
+
+    // Verify authenticated GET /api/health returns full diagnostics
+    let auth_health_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/health")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("auth health resp");
+    assert_eq!(auth_health_resp.status(), StatusCode::OK);
+    let auth_health_body = auth_health_resp
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let auth_health_json: serde_json::Value =
+        serde_json::from_slice(&auth_health_body).expect("json");
+    assert_eq!(auth_health_json["status"], "ok");
+    assert_eq!(auth_health_json["port"], handle.port());
 
     // Verify GET /api/clips/{id}/waveform (authenticated)
     let wave_resp = router
@@ -752,6 +780,8 @@ async fn test_ws_bus_mute_commands_silence_target_bus_and_broadcast_state_sync()
         mode: PlayMode::Loop,
         gain_linear: 1.0,
         header_interleaved: pcm,
+        total_frames: 48_000,
+        source_path: None,
         loop_start_frame: None,
         loop_end_frame: None,
     });
@@ -932,6 +962,191 @@ async fn test_ws_bus_mute_commands_silence_target_bus_and_broadcast_state_sync()
 
     let _ = ws_android.close(None).await;
     let _ = ws_peer.close(None).await;
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&upload_dir);
+}
+
+#[tokio::test]
+async fn test_security_one_time_qr_per_device_revoke_host_allowlist_and_ws_origin() {
+    let upload_dir = temp_upload_dir("security_s1_s2");
+    let handle = start_test_server(ServerConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        enable_mdns: false,
+        upload_dir: upload_dir.clone(),
+        ..ServerConfig::default()
+    })
+    .await;
+
+    let bootstrap_token = handle
+        .current_pairing_token()
+        .expect("initial pairing bootstrap token");
+    let router = build_router(Arc::clone(handle.state()));
+
+    // 1. Host header DNS-rebinding rejection (S2)
+    let rebind_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/health")
+                .header("host", "evil.attacker.example:47821")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(rebind_resp.status(), StatusCode::FORBIDDEN);
+
+    // 2. Cross-origin /ws upgrade rejection (S2)
+    let xorigin_ws = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/ws?token={bootstrap_token}"))
+                .header("host", format!("127.0.0.1:{}", handle.port()))
+                .header("origin", "https://evil.attacker.example")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(xorigin_ws.status(), StatusCode::FORBIDDEN);
+
+    // 3. Exchange one-time QR token -> receives per-device cookie & distinct token (S1)
+    let pair_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/pair/verify")
+                .header("host", format!("127.0.0.1:{}", handle.port()))
+                .header("content-type", "application/json")
+                .header("user-agent", "Mozilla/5.0 (Linux; Android 14) Chrome/130.0")
+                .body(Body::from(format!(r#"{{"token":"{bootstrap_token}"}}"#)))
+                .expect("req"),
+        )
+        .await
+        .expect("pair resp");
+    assert_eq!(pair_resp.status(), StatusCode::OK);
+    let pair_bytes = pair_resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect")
+        .to_bytes();
+    let pair_json: serde_json::Value = serde_json::from_slice(&pair_bytes).expect("json");
+    let device_token = pair_json["token"].as_str().expect("device token").to_string();
+    let device_id = pair_json["device_id"].as_str().expect("device id").to_string();
+    assert_ne!(
+        device_token, bootstrap_token,
+        "paired device must receive a unique per-device credential"
+    );
+
+    // 4. Consumed one-time QR bootstrap token cannot be reused by a second attacker!
+    let reuse_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/pair/verify")
+                .header("host", format!("127.0.0.1:{}", handle.port()))
+                .header("content-type", "application/json")
+                .body(Body::from(format!(r#"{{"token":"{bootstrap_token}"}}"#)))
+                .expect("req"),
+        )
+        .await
+        .expect("reuse resp");
+    assert_eq!(reuse_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 5. Rotating QR token creates a fresh pairing token without revoking already-paired device
+    let rotated_tok = handle.rotate_pairing_token().expect("rotate pairing token");
+    assert_ne!(rotated_tok, bootstrap_token);
+    let auth_check = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/health")
+                .header("authorization", format!("Bearer {device_token}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("auth check");
+    let auth_body = auth_check.into_body().collect().await.expect("b").to_bytes();
+    let auth_json: serde_json::Value = serde_json::from_slice(&auth_body).expect("json");
+    assert!(auth_json.get("port").is_some());
+
+    // 6. Revoking paired device invalidates its token immediately
+    assert_eq!(handle.list_paired_devices().len(), 1);
+    assert!(handle.revoke_paired_device(&device_id));
+    assert!(handle.list_paired_devices().is_empty());
+
+    let revoked_resp = router
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/clips/x/waveform")
+                .header("authorization", format!("Bearer {device_token}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("revoked resp");
+    assert_eq!(revoked_resp.status(), StatusCode::UNAUTHORIZED);
+
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&upload_dir);
+}
+
+#[tokio::test]
+async fn test_ws_clamps_extreme_and_non_finite_bus_and_ducking_gains() {
+    let upload_dir = temp_upload_dir("ws_clamp_r8");
+    let (_mixer, mixer_ctrl) = AudioMixer::new_pair();
+    let mut handle = start_test_server(ServerConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        enable_mdns: false,
+        upload_dir: upload_dir.clone(),
+        mixer_cmd_prod: Some(mixer_ctrl.cmd_tx),
+        mixer_telemetry: Some(Arc::clone(&mixer_ctrl.telemetry)),
+        ..ServerConfig::default()
+    })
+    .await;
+
+    let mut cmd_rx = handle.take_command_receiver().expect("cmd_rx");
+    handle.state().dispatch_client_command(ClientCommand::SetBusGain {
+        bus: BusId::Sfx,
+        gain_db: 60.0,
+        muted: false,
+    });
+    let clamped = cmd_rx.recv().await.expect("clamped bus gain");
+    match clamped {
+        ClientCommand::SetBusGain { gain_db, .. } => assert_eq!(gain_db, 12.0),
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    handle.state().dispatch_client_command(ClientCommand::SetBusGain {
+        bus: BusId::Sfx,
+        gain_db: f32::NAN,
+        muted: false,
+    });
+    assert!(cmd_rx.try_recv().is_err(), "NaN gain_db must be rejected");
+
+    handle
+        .state()
+        .dispatch_client_command(ClientCommand::SetAutoDucking {
+            enabled: true,
+            attenuation_db: Some(25.0),
+        });
+    let duck_cmd = cmd_rx.recv().await.expect("clamped duck");
+    match duck_cmd {
+        ClientCommand::SetAutoDucking { attenuation_db, .. } => {
+            assert_eq!(attenuation_db, Some(0.0));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&upload_dir);
 }

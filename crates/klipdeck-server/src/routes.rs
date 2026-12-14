@@ -7,10 +7,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, FromRequestParts, Multipart, Path, Query, State, WebSocketUpgrade};
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE};
+use axum::extract::{
+    DefaultBodyLimit, FromRequestParts, Multipart, Path, Query, Request, State, WebSocketUpgrade,
+};
+use axum::http::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, ORIGIN,
+    REFERRER_POLICY, SET_COOKIE, USER_AGENT,
+};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -18,11 +24,13 @@ use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 
-use crate::discovery::constant_time_token_eq;
 use crate::ws::{handle_ws_connection, AudioHealthSnapshot, ServerState};
 
 /// Cookie name issued on successful `POST /api/pair/verify`.
 pub const SESSION_COOKIE_NAME: &str = "klipdeck_session";
+
+/// Strict offline CSP header enforced on embedded Mobile PWA responses (PR1).
+pub const MOBILE_PWA_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 /// Allowed audio upload extensions (lowercase, without leading dot).
 pub const ALLOWED_AUDIO_EXTENSIONS: &[&str] = &["mp3", "wav", "ogg", "flac", "opus", "m4a"];
@@ -51,7 +59,12 @@ pub struct HealthResponse {
     pub audio: AudioHealthSnapshot,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MinimalHealthResponse {
+    pub status: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct PairVerifyRequest {
     pub token: Option<String>,
 }
@@ -60,6 +73,8 @@ pub struct PairVerifyRequest {
 pub struct PairVerifyResponse {
     pub verified: bool,
     pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -75,9 +90,60 @@ struct TokenQuery {
     token: Option<String>,
 }
 
-/// Extractor enforcing constant-time ephemeral session token authentication BEFORE
+/// Extractor enforcing constant-time per-device or pairing token authentication BEFORE
 /// running subsequent extractors (including `WebSocketUpgrade` and `Multipart`).
-pub struct RequireSessionAuth;
+struct RequireAllowedOrigin;
+
+impl FromRequestParts<Arc<ServerState>> for RequireAllowedOrigin {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<ServerState>,
+    ) -> Result<Self, Self::Rejection> {
+        if let Some(origin_val) = parts.headers.get(ORIGIN).and_then(|v| v.to_str().ok()) {
+            let Some(origin_host) = extract_origin_host_only(origin_val) else {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(ErrorResponse {
+                        error: "invalid WebSocket Origin header".to_string(),
+                    }),
+                )
+                    .into_response());
+            };
+            if !state.is_allowed_host(&origin_host) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(ErrorResponse {
+                        error: "cross-origin WebSocket rejected".to_string(),
+                    }),
+                )
+                    .into_response());
+            }
+            if let Some(req_host) = parts
+                .headers
+                .get(HOST)
+                .and_then(|v| v.to_str().ok())
+                .and_then(extract_host_only)
+            {
+                if origin_host != req_host {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        Json(ErrorResponse {
+                            error: "WebSocket Origin does not match Host".to_string(),
+                        }),
+                    )
+                        .into_response());
+                }
+            }
+        }
+        Ok(RequireAllowedOrigin)
+    }
+}
+
+pub struct RequireSessionAuth {
+    pub token: String,
+}
 
 impl FromRequestParts<Arc<ServerState>> for RequireSessionAuth {
     type Rejection = Response;
@@ -88,9 +154,7 @@ impl FromRequestParts<Arc<ServerState>> for RequireSessionAuth {
     ) -> Result<Self, Self::Rejection> {
         let candidate = extract_token_from_parts(parts);
         match candidate {
-            Some(tok) if constant_time_token_eq(&state.session_token, &tok) => {
-                Ok(RequireSessionAuth)
-            }
+            Some(tok) if state.is_token_valid(&tok) => Ok(RequireSessionAuth { token: tok }),
             _ => Err((
                 StatusCode::UNAUTHORIZED,
                 Json(ErrorResponse {
@@ -100,6 +164,60 @@ impl FromRequestParts<Arc<ServerState>> for RequireSessionAuth {
                 .into_response()),
         }
     }
+}
+
+fn extract_host_only(raw_host: &str) -> Option<String> {
+    let trimmed = raw_host.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('[') {
+        let end = trimmed.find(']')?;
+        return Some(trimmed[1..end].to_string());
+    }
+    if let Some((host, port)) = trimmed.rsplit_once(':') {
+        if !host.contains(':') && port.chars().all(|c| c.is_ascii_digit()) {
+            return Some(host.to_string());
+        }
+    }
+    Some(trimmed)
+}
+
+fn extract_origin_host_only(origin: &str) -> Option<String> {
+    let trimmed = origin.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))?;
+    let authority = rest.split('/').next()?.trim();
+    extract_host_only(authority)
+}
+
+async fn host_allowlist_middleware(
+    State(state): State<Arc<ServerState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if let Some(host_val) = req.headers().get(HOST).and_then(|v| v.to_str().ok()) {
+        let Some(host_only) = extract_host_only(host_val) else {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ErrorResponse {
+                    error: "invalid Host header".to_string(),
+                }),
+            )
+                .into_response();
+        };
+        if !state.is_allowed_host(&host_only) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ErrorResponse {
+                    error: "Host header rejected (DNS rebinding protection)".to_string(),
+                }),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
 }
 
 fn extract_token_from_parts(parts: &Parts) -> Option<String> {
@@ -222,7 +340,8 @@ pub fn sanitize_upload_filename(raw_name: &str) -> Result<(String, String), Stri
     Ok((safe_filename, ext))
 }
 
-/// Builds the Axum `0.8.9` router using strict `/{id}` path parameters.
+/// Builds the Axum `0.8.9` router using strict `/{id}` path parameters, Host allowlist,
+/// and per-device cookie authentication.
 pub fn build_router(state: Arc<ServerState>) -> Router {
     let upload_limit = state.max_upload_bytes.saturating_add(64 * 1024);
 
@@ -237,25 +356,100 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/ws", get(ws_upgrade_handler))
         .merge(upload_route)
         .fallback(serve_spa_asset)
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            host_allowlist_middleware,
+        ))
         .with_state(state)
 }
 
-async fn health_handler(State(state): State<Arc<ServerState>>) -> Json<HealthResponse> {
+async fn health_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    let mut candidate = None;
+    if let Some(auth_val) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if let Some(bearer) = auth_val
+            .strip_prefix("Bearer ")
+            .or_else(|| auth_val.strip_prefix("bearer "))
+        {
+            let trimmed = bearer.trim();
+            if !trimmed.is_empty() {
+                candidate = Some(trimmed.to_string());
+            }
+        }
+    }
+    if candidate.is_none() {
+        if let Some(query) = uri.query() {
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if k == "token" && !v.is_empty() {
+                        candidate = Some(v.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if candidate.is_none() {
+        candidate = extract_cookie_token(&headers);
+    }
+
+    let authed = candidate
+        .as_deref()
+        .is_some_and(|tok| state.is_token_valid(tok));
+
+    if !authed {
+        return (
+            StatusCode::OK,
+            Json(MinimalHealthResponse {
+                status: "ok".to_string(),
+            }),
+        )
+            .into_response();
+    }
+
     let audio = state.current_audio_health();
     let vpn_detected = state
         .vpn_detected
         .load(std::sync::atomic::Ordering::Acquire);
     let vpn_warning = state.vpn_warning.read().ok().and_then(|g| g.clone());
 
-    Json(HealthResponse {
-        status: "ok".to_string(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        port: state.port(),
-        active_clients: state.active_client_count(),
-        vpn_detected,
-        vpn_warning,
-        audio,
-    })
+    (
+        StatusCode::OK,
+        Json(HealthResponse {
+            status: "ok".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            port: state.port(),
+            active_clients: state.active_client_count(),
+            vpn_detected,
+            vpn_warning,
+            audio,
+        }),
+    )
+        .into_response()
+}
+
+fn summarize_user_agent(headers: &HeaderMap) -> String {
+    let raw = headers
+        .get(USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("android") && lower.contains("chrome") {
+        "Android Chrome".to_string()
+    } else if lower.contains("android") {
+        "Android Device".to_string()
+    } else if lower.contains("iphone") || lower.contains("ipad") {
+        "iOS Safari".to_string()
+    } else if lower.contains("chrome") {
+        "Chrome Remote".to_string()
+    } else if lower.contains("firefox") {
+        "Firefox Remote".to_string()
+    } else {
+        "Paired Browser".to_string()
+    }
 }
 
 async fn pair_verify_handler(
@@ -289,25 +483,27 @@ async fn pair_verify_handler(
             .into_response();
     };
 
-    if !constant_time_token_eq(&state.session_token, &token) {
+    let label = summarize_user_agent(&headers);
+    let Some(session) = state.exchange_pairing_token(&token, &label) else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(ErrorResponse {
-                error: "invalid pairing token".to_string(),
+                error: "invalid or expired pairing token".to_string(),
             }),
         )
             .into_response();
-    }
+    };
 
     let cookie_val = format!(
         "{SESSION_COOKIE_NAME}={}; Path=/; HttpOnly; SameSite=Strict",
-        state.session_token
+        session.token
     );
     let mut response = (
         StatusCode::OK,
         Json(PairVerifyResponse {
             verified: true,
-            token: state.session_token.clone(),
+            token: session.token,
+            device_id: Some(session.device_id),
         }),
     )
         .into_response();
@@ -481,11 +677,14 @@ async fn upload_pad_handler(
 }
 
 async fn ws_upgrade_handler(
-    _auth: RequireSessionAuth,
+    auth: RequireSessionAuth,
+    _origin: RequireAllowedOrigin,
     ws: WebSocketUpgrade,
     State(state): State<Arc<ServerState>>,
 ) -> Response {
-    ws.on_upgrade(move |socket| handle_ws_connection(socket, state))
+
+    let tok = auth.token;
+    ws.on_upgrade(move |socket| handle_ws_connection(socket, state, Some(tok)))
 }
 
 async fn serve_spa_asset(uri: Uri) -> Response {
@@ -537,6 +736,19 @@ async fn serve_spa_asset(uri: Uri) -> Response {
     (StatusCode::NOT_FOUND, "asset not found").into_response()
 }
 
+fn apply_security_headers(resp: &mut Response) {
+    resp.headers_mut().insert(
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(MOBILE_PWA_CSP),
+    );
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    resp.headers_mut()
+        .insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+}
+
 fn build_asset_response(path: &str, data: Vec<u8>) -> Response {
     let mime = mime_type_for_path(path);
     let cache = if path.starts_with("assets/") {
@@ -552,6 +764,7 @@ fn build_asset_response(path: &str, data: Vec<u8>) -> Response {
     }
     resp.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static(cache));
+    apply_security_headers(&mut resp);
     resp
 }
 

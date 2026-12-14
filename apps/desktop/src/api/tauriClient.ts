@@ -19,6 +19,7 @@ import type {
   AutoProfileSwitchEvent,
   ClipSnapshotDto,
   ImportProgressEvent,
+  PairedDeviceInfo,
   PairingInfoDto,
   PttConfig,
   ShortcutCommandError,
@@ -310,8 +311,20 @@ export async function importKlipdeckPackBytes(
   });
 }
 
-export async function getPairingInfo(): Promise<PairingInfoDto> {
-  return callCommand<PairingInfoDto>('get_pairing_info');
+export async function getPairingInfo(rotate = false): Promise<PairingInfoDto> {
+  return callCommand<PairingInfoDto>('get_pairing_info', { rotate });
+}
+
+export async function rotatePairingToken(): Promise<PairingInfoDto> {
+  return callCommand<PairingInfoDto>('rotate_pairing_token');
+}
+
+export async function listPairedDevices(): Promise<PairedDeviceInfo[]> {
+  return callCommand<PairedDeviceInfo[]>('list_paired_devices');
+}
+
+export async function revokePairedDevice(deviceId: string): Promise<PairedDeviceInfo[]> {
+  return callCommand<PairedDeviceInfo[]>('revoke_paired_device', { deviceId });
 }
 
 export async function enableUsbBridge(): Promise<AdbBridgeReport> {

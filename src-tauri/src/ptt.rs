@@ -430,7 +430,7 @@ impl Drop for PttEngine {
     }
 }
 
-/// Default foreground-window Auto-Profile rule presets for common apps and games.
+/// Default foreground-window Auto-Profile rule presets (shipped disabled until user creates/maps targets).
 pub fn default_auto_profile_rules() -> Vec<AutoProfileRule> {
     vec![
         AutoProfileRule {
@@ -438,42 +438,42 @@ pub fn default_auto_profile_rules() -> Vec<AutoProfileRule> {
             app_name: "Discord".to_string(),
             window_title_pattern: "discord".to_string(),
             target_profile_id: "profile-discord".to_string(),
-            enabled: true,
+            enabled: false,
         },
         AutoProfileRule {
             id: "rule-valorant".to_string(),
             app_name: "Valorant".to_string(),
             window_title_pattern: "valorant".to_string(),
             target_profile_id: "profile-valorant".to_string(),
-            enabled: true,
+            enabled: false,
         },
         AutoProfileRule {
             id: "rule-cs2".to_string(),
             app_name: "CS2".to_string(),
             window_title_pattern: "counter-strike 2|cs2".to_string(),
             target_profile_id: "profile-cs2".to_string(),
-            enabled: true,
+            enabled: false,
         },
         AutoProfileRule {
             id: "rule-obs".to_string(),
             app_name: "OBS".to_string(),
             window_title_pattern: "obs".to_string(),
             target_profile_id: "profile-obs".to_string(),
-            enabled: true,
+            enabled: false,
         },
         AutoProfileRule {
             id: "rule-foundry-vtt".to_string(),
             app_name: "Foundry VTT".to_string(),
             window_title_pattern: "foundry vtt|foundry virtual tabletop".to_string(),
             target_profile_id: "profile-foundry-vtt".to_string(),
-            enabled: true,
+            enabled: false,
         },
         AutoProfileRule {
             id: "rule-zoom".to_string(),
             app_name: "Zoom".to_string(),
             window_title_pattern: "zoom".to_string(),
             target_profile_id: "profile-zoom".to_string(),
-            enabled: true,
+            enabled: false,
         },
     ]
 }
@@ -1352,6 +1352,13 @@ mod tests {
     #[test]
     fn foreground_window_matcher_covers_presets_case_insensitively_and_skips_disabled() {
         let mut rules = default_auto_profile_rules();
+        assert!(
+            rules.iter().all(|r| !r.enabled),
+            "default auto-profile rules must ship disabled until bound to real profiles"
+        );
+        for rule in &mut rules {
+            rule.enabled = true;
+        }
 
         let cases = [
             ("#general - My Server - DISCORD", "rule-discord", "Discord", "profile-discord"),
@@ -1381,7 +1388,11 @@ mod tests {
 
     #[test]
     fn auto_profile_matcher_debounces_identical_consecutive_titles() {
-        let mut matcher = AutoProfileMatcher::new(default_auto_profile_rules());
+        let mut rules = default_auto_profile_rules();
+        for rule in &mut rules {
+            rule.enabled = true;
+        }
+        let mut matcher = AutoProfileMatcher::new(rules);
 
         let first = matcher.evaluate_window_title(Some("#general - Discord"));
         assert!(first.is_some());

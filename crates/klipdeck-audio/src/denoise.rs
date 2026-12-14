@@ -9,6 +9,36 @@ pub const RNNOISE_FRAME_SIZE: usize = DenoiseState::FRAME_SIZE; // 480 samples (
 const FIFO_CAPACITY: usize = 4096;
 const FIFO_MASK: usize = FIFO_CAPACITY - 1;
 const MAX_SUBCHUNK: usize = 2048;
+const DENORMAL_THRESHOLD: f32 = 1e-18;
+
+/// Flushes sub-normal magnitudes to zero so silent filters/envelopes never hit slow CPU microcode.
+#[inline]
+pub fn flush_denormal(x: f32) -> f32 {
+    if !x.is_finite() || x.abs() < DENORMAL_THRESHOLD {
+        0.0
+    } else {
+        x
+    }
+}
+
+/// Enables hardware Flush-To-Zero (FTZ) and Denormals-Are-Zero (DAZ) on x86/x86_64 audio threads.
+#[inline]
+pub fn enable_ftz_daz() {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let mut mxcsr: u32 = 0;
+        std::arch::asm!("stmxcsr [{}]", in(reg) &mut mxcsr, options(nostack));
+        mxcsr |= 0x8040;
+        std::arch::asm!("ldmxcsr [{}]", in(reg) &mxcsr, options(nostack));
+    }
+    #[cfg(target_arch = "x86")]
+    unsafe {
+        let mut mxcsr: u32 = 0;
+        std::arch::asm!("stmxcsr [{}]", in(reg) &mut mxcsr, options(nostack));
+        mxcsr |= 0x8040;
+        std::arch::asm!("ldmxcsr [{}]", in(reg) &mxcsr, options(nostack));
+    }
+}
 
 /// Lock-free, zero-allocation fixed-capacity ring FIFO for adapting arbitrary audio callback
 /// block sizes (e.g. 256, 512) into fixed 480-sample frames.
@@ -186,10 +216,10 @@ impl ButterworthHpf80 {
     pub fn process_sample(&mut self, x: f32) -> f32 {
         let clean_x = if x.is_finite() { x } else { 0.0 };
         let y = self.b0 * clean_x + self.z1;
-        self.z1 = self.b1 * clean_x - self.a1 * y + self.z2;
-        self.z2 = self.b2 * clean_x - self.a2 * y;
+        self.z1 = flush_denormal(self.b1 * clean_x - self.a1 * y + self.z2);
+        self.z2 = flush_denormal(self.b2 * clean_x - self.a2 * y);
         if y.is_finite() {
-            y
+            flush_denormal(y)
         } else {
             self.z1 = 0.0;
             self.z2 = 0.0;
@@ -211,6 +241,8 @@ pub struct VocalDenoiser {
     gate_gain: f32,
     gate_attack_coeff: f32,
     gate_release_coeff: f32,
+    wet_mix: f32,
+    mix_step: f32,
     enabled: bool,
 }
 
@@ -228,26 +260,28 @@ impl VocalDenoiser {
             gate_gain: 1.0,
             gate_attack_coeff: 1.0 - (-1.0 / (sr * 0.002)).exp(),
             gate_release_coeff: 1.0 - (-1.0 / (sr * 0.060)).exp(),
+            wet_mix: 1.0,
+            mix_step: 1.0 / 240.0, // 5 ms crossfade @ 48 kHz
             enabled: true,
         }
     }
 
+    /// Sets denoiser state immediately (for startup / deterministic unit-test configuration).
     pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        self.wet_mix = if enabled { 1.0 } else { 0.0 };
+    }
+
+    /// Toggles denoiser state smoothly over a 5 ms crossfade during active real-time playback.
+    pub fn set_enabled_smooth(&mut self, enabled: bool) {
         self.enabled = enabled;
     }
 
     /// Processes mono vocal block (`input.len() == output.len()`) with zero heap allocations.
+    ///
+    /// Preserves the exact 480-sample (10 ms) FIFO delay in both enabled and bypassed modes and
+    /// crossfades the transition smoothly over 5 ms so toggling live never shifts phase or clicks.
     pub fn process_block(&mut self, input: &[f32], output: &mut [f32]) {
-        let len = input.len().min(output.len());
-        if !self.enabled {
-            if let (Some(src), Some(dst)) = (input.get(..len), output.get_mut(..len)) {
-                for (d, &s) in dst.iter_mut().zip(src.iter()) {
-                    *d = if s.is_finite() { s } else { 0.0 };
-                }
-            }
-            return;
-        }
-
         let hpf = &mut self.hpf;
         let rnnoise = &mut self.rnnoise;
         let rn_in = &mut self.rn_in;
@@ -257,31 +291,40 @@ impl VocalDenoiser {
         let gate_gain = &mut self.gate_gain;
         let attack = self.gate_attack_coeff;
         let release = self.gate_release_coeff;
+        let enabled = self.enabled;
+        let wet_mix = &mut self.wet_mix;
+        let mix_step = self.mix_step;
 
         self.adapter.process_with_pre(
             input,
             output,
-            |s| hpf.process_sample(s),
+            |s| if s.is_finite() { s } else { 0.0 },
             |frame_in, frame_out| {
-                // nnnoiseless expects i16-scaled f32 in [-32768.0, 32767.0].
+                if !enabled && *wet_mix <= 0.0 {
+                    frame_out.copy_from_slice(frame_in);
+                    *gate_env = flush_denormal(*gate_env * 0.99);
+                    *gate_gain = 1.0;
+                    return;
+                }
+
+                // Run 80 Hz HPF -> nnnoiseless (expects i16-scaled f32 in [-32768.0, 32767.0]).
                 for (dst, &src) in rn_in.iter_mut().zip(frame_in.iter()) {
-                    *dst = if src.is_finite() {
-                        (src * 32_768.0).clamp(-32_768.0, 32_767.0)
-                    } else {
-                        0.0
-                    };
+                    let hpf_sample = hpf.process_sample(src);
+                    *dst = (hpf_sample * 32_768.0).clamp(-32_768.0, 32_767.0);
                 }
                 let _vad = rnnoise.process_frame(rn_out, rn_in);
 
-                for (dst, &src_scaled) in frame_out.iter_mut().zip(rn_out.iter()) {
-                    let s = if src_scaled.is_finite() {
+                let target_mix = if enabled { 1.0_f32 } else { 0.0_f32 };
+                for (idx, dst) in frame_out.iter_mut().enumerate() {
+                    let src_scaled = rn_out.get(idx).copied().unwrap_or(0.0);
+                    let denoised = if src_scaled.is_finite() {
                         src_scaled * (1.0 / 32_768.0)
                     } else {
                         0.0
                     };
-                    let abs_s = s.abs();
+                    let abs_s = denoised.abs();
                     let env_coeff = if abs_s > *gate_env { attack } else { release };
-                    *gate_env += env_coeff * (abs_s - *gate_env);
+                    *gate_env = flush_denormal(*gate_env + env_coeff * (abs_s - *gate_env));
 
                     let target_gain = if *gate_env >= gate_thresh {
                         1.0
@@ -294,9 +337,17 @@ impl VocalDenoiser {
                     } else {
                         release
                     };
-                    *gate_gain += gain_coeff * (target_gain - *gate_gain);
+                    *gate_gain = flush_denormal(*gate_gain + gain_coeff * (target_gain - *gate_gain));
 
-                    *dst = s * *gate_gain;
+                    if *wet_mix < target_mix {
+                        *wet_mix = (*wet_mix + mix_step).min(target_mix);
+                    } else if *wet_mix > target_mix {
+                        *wet_mix = (*wet_mix - mix_step).max(target_mix);
+                    }
+
+                    let wet_sample = denoised * *gate_gain;
+                    let dry_sample = frame_in.get(idx).copied().unwrap_or(0.0);
+                    *dst = flush_denormal(dry_sample + *wet_mix * (wet_sample - dry_sample));
                 }
             },
         );
@@ -367,6 +418,40 @@ mod tests {
         assert!(
             tail_rms < 0.05,
             "30 Hz rumble was not attenuated enough: tail_rms={tail_rms}"
+        );
+    }
+
+    #[test]
+    fn denoiser_bypass_preserves_480_sample_latency_and_crossfades_without_clicks() {
+        let mut denoiser = VocalDenoiser::new();
+        denoiser.set_enabled(false);
+
+        let total = 2400;
+        let input: Vec<f32> = (0..total)
+            .map(|i| (2.0 * PI * 300.0 * (i as f32 / 48_000.0)).sin() * 0.35)
+            .collect();
+        let mut out = vec![0.0_f32; total];
+
+        // Initial disabled state keeps exact 480-sample FIFO alignment (zero latency shift).
+        denoiser.process_block(&input[..1440], &mut out[..1440]);
+        for i in RNNOISE_FRAME_SIZE..1440 {
+            assert!(
+                (out[i] - input[i - RNNOISE_FRAME_SIZE]).abs() < 1e-6,
+                "bypass shifted latency at index {i}: got {}, expected {}",
+                out[i],
+                input[i - RNNOISE_FRAME_SIZE]
+            );
+        }
+
+        // Toggle RNNoise ON smoothly mid-stream and verify no step discontinuity click occurs.
+        denoiser.set_enabled_smooth(true);
+        denoiser.process_block(&input[1440..], &mut out[1440..]);
+        let max_step = (1..total)
+            .map(|i| (out[i] - out[i - 1]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_step < 0.12,
+            "live RNNoise toggle introduced click discontinuity: max_step={max_step}"
         );
     }
 }

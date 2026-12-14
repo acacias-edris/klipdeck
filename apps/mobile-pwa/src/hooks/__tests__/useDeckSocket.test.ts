@@ -107,6 +107,15 @@ describe('useDeckSocket', () => {
 
     MockWebSocket.instances = [];
     vi.stubGlobal('WebSocket', MockWebSocket);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({ verified: true, token: 'per-device-256', device_id: 'dev-1' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      ),
+    );
 
     window.sessionStorage.clear();
     window.history.replaceState({}, '', '/');
@@ -124,26 +133,31 @@ describe('useDeckSocket', () => {
     document.body.innerHTML = '';
   });
 
-  it('extracts ?token= from URL, persists it to sessionStorage, and falls back to stored token', () => {
+  it('exchanges ?token= from URL via POST /api/pair/verify, strips URL query, persists per-device token, and falls back to stored token', async () => {
     expect(resolveSessionToken('', window.sessionStorage)).toBeNull();
 
     window.history.replaceState({}, '', '/?token=qr-secret-256');
     const firstMount = mountUseDeckSocket();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
 
-    expect(window.sessionStorage.getItem(SESSION_TOKEN_STORAGE_KEY)).toBe('qr-secret-256');
+    expect(window.location.search).toBe('');
+    expect(window.sessionStorage.getItem(SESSION_TOKEN_STORAGE_KEY)).toBe('per-device-256');
     expect(firstMount.getCurrent().connectionStatus).toBe('connecting');
     expect(MockWebSocket.instances).toHaveLength(1);
     expect(MockWebSocket.instances[0].url).toBe(
-      buildDeckWebSocketUrl(window.location, 'qr-secret-256'),
+      buildDeckWebSocketUrl(window.location, 'per-device-256'),
     );
     firstMount.unmount();
 
-    // Remove ?token= from URL; subsequent mount must reuse sessionStorage token
+    // Subsequent mount with clean URL must reuse persisted per-device sessionStorage token
     window.history.replaceState({}, '', '/');
     const secondMount = mountUseDeckSocket();
     expect(secondMount.getCurrent().connectionStatus).toBe('connecting');
     expect(MockWebSocket.instances).toHaveLength(2);
-    expect(MockWebSocket.instances[1].url).toContain('token=qr-secret-256');
+    expect(MockWebSocket.instances[1].url).toContain('token=per-device-256');
     secondMount.unmount();
 
     // With neither URL nor sessionStorage token, stays in no_token and opens no socket
@@ -163,7 +177,7 @@ describe('useDeckSocket', () => {
     expect(computeReconnectDelayMs(5)).toBe(MAX_RECONNECT_DELAY_MS);
     expect(computeReconnectDelayMs(12)).toBe(MAX_RECONNECT_DELAY_MS);
 
-    window.history.replaceState({}, '', '/?token=backoff-token');
+    window.sessionStorage.setItem(SESSION_TOKEN_STORAGE_KEY, 'backoff-token');
     const mounted = mountUseDeckSocket();
     expect(MockWebSocket.instances).toHaveLength(1);
 
@@ -241,7 +255,7 @@ describe('useDeckSocket', () => {
   });
 
   it('triggers instant resync on visibilitychange when returning visible with stale or closed socket', () => {
-    window.history.replaceState({}, '', '/?token=vis-token');
+    window.sessionStorage.setItem(SESSION_TOKEN_STORAGE_KEY, 'vis-token');
     const mounted = mountUseDeckSocket();
     expect(MockWebSocket.instances).toHaveLength(1);
 

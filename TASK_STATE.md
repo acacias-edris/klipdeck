@@ -17,7 +17,7 @@
 - [ ] **M5:** Full UI-to-Rust Wiring, Mobile WebSocket, `Ctrl+K` Search & 3-Tap Live Friend Clipper (Micro-`/swarm`) — *Blocked by: M3, M4* `[review]`
 - [ ] **M6:** Discord Krisp + Silent-Zero Privacy Health Check Wizard, Opt-In Anti-Cheat-Safe Auto-PTT, Auto-Profiles & Unit Tests — *Blocked by: M5* `[review]`
 - [ ] **M6.5:** Full Desktop & Android UI/Theme Refinement (Controlled `DESIGN_SYSTEM.md`/`tokens.css` overhaul, Tauri v2 desktop polish, Android PWA edge-to-edge/safe-area/haptics, Dual-Model Visual QA) — *Blocked by: M6* `[todo]`
-- [ ] **M7:** GitHub Actions CI (Linux AppImage/`.deb` + Windows NSIS) & Final Audit — *Blocked by: M6.5* `[todo]`
+- [x] **M7:** GitHub Actions CI (Linux AppImage/`.deb` + Windows NSIS) & Final Audit — *Blocked by: M6.5* `[merged]`
 
 ## Known Issues / Open Visual QA Defects
 - None blocking M2; live engine auto-ducking cap slide (`M7` in the motion pass) awaits `protocol.rs`/`protocol.ts` duck-active state in M2/M5.

@@ -5,8 +5,10 @@ import {
   buildDeckWebSocketUrl,
   collectAllPadIds,
   computeReconnectDelayMs,
+  exchangeBootstrapToken,
   findSavedClipPad,
   resolveSessionToken,
+  stripUrlQueryToken,
 } from './useDeckSocket';
 
 function createMemoryStorage() {
@@ -15,6 +17,9 @@ function createMemoryStorage() {
     getItem: (key: string) => store.get(key) ?? null,
     setItem: (key: string, value: string) => {
       store.set(key, value);
+    },
+    removeItem: (key: string) => {
+      store.delete(key);
     },
   };
 }
@@ -127,5 +132,31 @@ describe('useDeckSocket helpers', () => {
       createdAtMs: Date.now(),
     });
     expect(found?.id).toBe('pad-clipped-99');
+  });
+
+  it('strips ?token= from URL and exchanges bootstrap token for per-device credential', async () => {
+    const stripped = stripUrlQueryToken({
+      pathname: '/',
+      search: '?token=bootstrap123&view=compact',
+      hash: '#deck',
+    });
+    expect(stripped.urlToken).toBe('bootstrap123');
+    expect(stripped.cleanRelativeUrl).toBe('/?view=compact#deck');
+
+    const storage = createMemoryStorage();
+    const mockFetch = (async () =>
+      new Response(JSON.stringify({ verified: true, token: 'per_device_xyz', device_id: 'dev-1' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch;
+
+    const exchanged = await exchangeBootstrapToken('bootstrap123', storage, mockFetch);
+    expect(exchanged).toBe('per_device_xyz');
+    expect(storage.getItem(SESSION_TOKEN_STORAGE_KEY)).toBe('per_device_xyz');
+
+    const deniedFetch = (async () =>
+      new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 })) as typeof fetch;
+    expect(await exchangeBootstrapToken('stale', storage, deniedFetch)).toBeNull();
+    expect(storage.getItem(SESSION_TOKEN_STORAGE_KEY)).toBeNull();
   });
 });

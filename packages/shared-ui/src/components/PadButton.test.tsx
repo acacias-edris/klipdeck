@@ -53,4 +53,31 @@ describe('PadButton', () => {
     expect(button.getAttribute('data-hit-flash')).toBe('even');
     expect(button.className).toContain('hitFlashEven');
   });
+
+  it('shows neutral LUFS N/A on failed analysis and honors compensated lufsGainDb identically', () => {
+    const { rerender } = render(
+      <PadButton
+        id="pad-silent"
+        title="Silent Clip"
+        mode="OneShot"
+        lufs={-70.0}
+        lufsGainDb={0}
+        durationSec={1.0}
+      />,
+    );
+    expect(screen.getByText('LUFS N/A')).toBeTruthy();
+
+    rerender(
+      <PadButton
+        id="pad-normalized"
+        title="Normalized Clip"
+        mode="OneShot"
+        lufs={-17.2}
+        lufsGainDb={3.2}
+        durationSec={1.0}
+      />,
+    );
+    expect(screen.queryByText(/-17\.2 LUFS/i)).toBeNull();
+    expect(screen.queryByText(/LUFS N\/A/i)).toBeNull();
+  });
 });

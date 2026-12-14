@@ -41,6 +41,7 @@ use crate::backend::{
     SilentZeroDetector, WatchdogStatus, DEFAULT_WATCHDOG_STALL_MS, SILENT_ZERO_FRAMES_THRESHOLD,
 };
 use crate::clipper::ClipperTap;
+use crate::denoise::enable_ftz_daz;
 use crate::mixer::{AudioMixer, MixerControl};
 
 const SPSC_CAPACITY_FRAMES: usize = 8_192;
@@ -931,6 +932,133 @@ extern "system" {
     fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
     fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
     fn CloseHandle(h_object: *mut c_void) -> i32;
+    fn GetCurrentThread() -> *mut c_void;
+    fn SetThreadPriority(h_thread: *mut c_void, n_priority: i32) -> i32;
+    fn CreateWaitableTimerExW(
+        lp_timer_attributes: *const c_void,
+        lp_timer_name: *const u16,
+        dw_flags: u32,
+        dw_desired_access: u32,
+    ) -> *mut c_void;
+    fn SetWaitableTimer(
+        h_timer: *mut c_void,
+        lp_due_time: *const i64,
+        l_period: i32,
+        pfn_completion_routine: *const c_void,
+        lp_arg_to_completion_routine: *const c_void,
+        f_resume: i32,
+    ) -> i32;
+    fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+}
+
+#[link(name = "avrt")]
+extern "system" {
+    fn AvSetMmThreadCharacteristicsW(task_name: *const u16, task_index: *mut u32) -> *mut c_void;
+    fn AvRevertMmThreadCharacteristics(avrt_handle: *mut c_void) -> i32;
+}
+
+const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+const TIMER_ALL_ACCESS_MASK: u32 = 0x001F_0003;
+
+/// Raises the current audio thread into Windows MMCSS "Pro Audio" + TIME_CRITICAL and reverts on Drop.
+struct MmcssAudioGuard {
+    handle: *mut c_void,
+}
+
+impl MmcssAudioGuard {
+    fn enter_pro_audio() -> Self {
+        enable_ftz_daz();
+        let mut task_index: u32 = 0;
+        let task_name: [u16; 10] = [
+            b'P' as u16,
+            b'r' as u16,
+            b'o' as u16,
+            b' ' as u16,
+            b'A' as u16,
+            b'u' as u16,
+            b'd' as u16,
+            b'i' as u16,
+            b'o' as u16,
+            0,
+        ];
+        let handle = unsafe { AvSetMmThreadCharacteristicsW(task_name.as_ptr(), &mut task_index) };
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        }
+        Self { handle }
+    }
+}
+
+impl Drop for MmcssAudioGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                let _ = AvRevertMmThreadCharacteristics(self.handle);
+            }
+        }
+    }
+}
+
+/// High-resolution waitable timer avoiding Windows 15.6 ms `thread::sleep` granularity drops.
+struct HighResWaitableTimer {
+    handle: *mut c_void,
+}
+
+impl HighResWaitableTimer {
+    fn new() -> Option<Self> {
+        let mut h = unsafe {
+            CreateWaitableTimerExW(
+                ptr::null(),
+                ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS_MASK,
+            )
+        };
+        if h.is_null() {
+            h = unsafe {
+                CreateWaitableTimerExW(ptr::null(), ptr::null(), 0, TIMER_ALL_ACCESS_MASK)
+            };
+        }
+        if h.is_null() {
+            None
+        } else {
+            Some(Self { handle: h })
+        }
+    }
+
+    fn sleep_duration(&self, dur: Duration) {
+        let hundreds_ns = (dur.as_nanos() / 100).max(1) as i64;
+        let due_time = -hundreds_ns;
+        let ok = unsafe {
+            SetWaitableTimer(
+                self.handle,
+                &due_time,
+                0,
+                ptr::null(),
+                ptr::null(),
+                0,
+            )
+        };
+        if ok != 0 {
+            let timeout_ms = (dur.as_millis() as u32).saturating_add(20).max(10);
+            unsafe {
+                let _ = WaitForSingleObject(self.handle, timeout_ms);
+            }
+        } else {
+            thread::sleep(dur);
+        }
+    }
+}
+
+impl Drop for HighResWaitableTimer {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
 }
 
 /// Registers an `IMMNotificationClient` on `IMMDeviceEnumerator` and unregisters cleanly on `Drop`.
@@ -1286,6 +1414,7 @@ fn run_capture_worker(
     stop_flag: Arc<AtomicBool>,
 ) -> HeapProd<f32> {
     let _com = ComInitGuard::init_mta();
+    let _mmcss = MmcssAudioGuard::enter_pro_audio();
     let disconnect_flag = Arc::new(AtomicBool::new(false));
 
     let (audio_client, sample_desc, h_event, _session_reg, friendly) =
@@ -1473,6 +1602,7 @@ fn run_render_worker(
     stop_flag: Arc<AtomicBool>,
 ) -> HeapCons<f32> {
     let _com = ComInitGuard::init_mta();
+    let _mmcss = MmcssAudioGuard::enter_pro_audio();
     let disconnect_flag = Arc::new(AtomicBool::new(false));
 
     let (audio_client, sample_desc, h_event, _session_reg, friendly) =
@@ -1655,6 +1785,7 @@ fn run_process_loopback_worker(
     stop_flag: Arc<AtomicBool>,
 ) -> Option<ClipperTap> {
     let _com = ComInitGuard::init_mta();
+    let _mmcss = MmcssAudioGuard::enter_pro_audio();
     let Some(pid) = resolve_target_pid_windows(&target) else {
         tracing::debug!(target = %target, "Process loopback target PID not currently running");
         return clipper_tap;
@@ -1800,6 +1931,9 @@ fn run_mixer_thread(
     mon_connected: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
 ) -> (Box<AudioMixer>, HeapCons<f32>, HeapProd<f32>, HeapProd<f32>) {
+    let _mmcss = MmcssAudioGuard::enter_pro_audio();
+    let timer = HighResWaitableTimer::new();
+
     let block_samples = block_frames.saturating_mul(2);
     let mut mic_buf = vec![0.0_f32; block_samples];
     let mut vmic_buf = vec![0.0_f32; block_samples];
@@ -1808,7 +1942,7 @@ fn run_mixer_thread(
     let block_ns = (block_frames as u64).saturating_mul(1_000_000_000)
         / u64::from(crate::INTERNAL_SAMPLE_RATE_HZ);
     let block_dur = Duration::from_nanos(block_ns.max(500_000));
-    let max_lag = block_dur.saturating_mul(4);
+    let max_lag = Duration::from_millis(250);
     let mut next_tick = Instant::now() + block_dur;
 
     // --- REAL-TIME 48 kHz MIXER HOT LOOP (zero alloc, zero lock, zero logging, zero panics) ---
@@ -1831,7 +1965,12 @@ fn run_mixer_thread(
 
         let now = Instant::now();
         if now < next_tick {
-            thread::sleep(next_tick.saturating_duration_since(now));
+            let sleep_for = next_tick.saturating_duration_since(now);
+            if let Some(ref hrt) = timer {
+                hrt.sleep_duration(sleep_for);
+            } else {
+                thread::sleep(sleep_for);
+            }
             next_tick += block_dur;
         } else if now.saturating_duration_since(next_tick) > max_lag {
             next_tick = now + block_dur;
@@ -1912,6 +2051,38 @@ fn stop_and_reclaim_render(
     }
 }
 
+/// Pure supervisor state helper checking whether any expected WASAPI stream needs hot-rebind.
+#[inline]
+fn supervisor_has_missing_stream(
+    capture_missing: bool,
+    expected_vmic_device: bool,
+    vmic_missing: bool,
+    mon_missing: bool,
+    loopback_expected: bool,
+    loopback_missing: bool,
+) -> bool {
+    capture_missing
+        || mon_missing
+        || (expected_vmic_device && vmic_missing)
+        || (loopback_expected && loopback_missing)
+}
+
+/// Pure aggregate health check across Capture, Virtual Mic (VB-Cable), and Monitor Out.
+#[inline]
+fn evaluate_supervisor_health(
+    expected_capture: bool,
+    capture_healthy: bool,
+    expected_vmic: bool,
+    vmic_healthy: bool,
+    expected_mon: bool,
+    mon_healthy: bool,
+) -> bool {
+    let capture_ok = !expected_capture || capture_healthy;
+    let vmic_ok = !expected_vmic || vmic_healthy;
+    let mon_ok = !expected_mon || mon_healthy;
+    capture_ok && vmic_ok && mon_ok && (capture_healthy || vmic_healthy || mon_healthy)
+}
+
 fn stop_and_reclaim_loopback(
     slot: &mut Option<LoopbackHandle>,
     tap_slot: &mut Option<ClipperTap>,
@@ -1953,6 +2124,7 @@ fn run_supervisor_thread(
     let mut last_topology_epoch = signals.topology_epoch.load(Ordering::Acquire);
     let mut last_rebind_attempt = Instant::now() - Duration::from_millis(REBIND_RETRY_INTERVAL_MS);
     let mut expected_capture_device = false;
+    let mut expected_vmic_device = false;
     let mut expected_mon_device = false;
 
     while !stop_flag.load(Ordering::Acquire) {
@@ -2003,18 +2175,24 @@ fn run_supervisor_thread(
             }
         }
 
-        // 3. Attempt hot-rebind if topology changed or any desired stream is currently unbound.
+        // 3. Attempt hot-rebind if topology changed or any desired stream (including VB-Cable vmic) is unbound.
         let retry_due =
             last_rebind_attempt.elapsed() >= Duration::from_millis(REBIND_RETRY_INTERVAL_MS);
-        let any_missing = capture_stream.is_none()
-            || mon_stream.is_none()
-            || (config.loopback_target.is_some() && loopback_stream.is_none());
+        let any_missing = supervisor_has_missing_stream(
+            capture_stream.is_none(),
+            expected_vmic_device,
+            vmic_stream.is_none(),
+            mon_stream.is_none(),
+            config.loopback_target.is_some(),
+            loopback_stream.is_none(),
+        );
 
         if needs_rebind || (any_missing && retry_due) {
             last_rebind_attempt = Instant::now();
             let bindings = resolve_bindings(&config);
             expected_capture_device =
                 bindings.capture_id.is_some() || config.input_device_id.is_some();
+            expected_vmic_device = expected_vmic_device || bindings.vmic_id.is_some();
             expected_mon_device =
                 bindings.monitor_id.is_some() || config.output_device_id.is_some();
 
@@ -2163,16 +2341,24 @@ fn run_supervisor_thread(
             }
         }
 
-        // 4. Update aggregate backend watchdog status.
+        // 4. Update aggregate backend watchdog status (including VB-Cable virtual mic health).
         let capture_healthy = capture_stream
+            .as_ref()
+            .is_some_and(|h| h.watchdog.evaluate() == WatchdogStatus::Active);
+        let vmic_healthy = vmic_stream
             .as_ref()
             .is_some_and(|h| h.watchdog.evaluate() == WatchdogStatus::Active);
         let mon_healthy = mon_stream
             .as_ref()
             .is_some_and(|h| h.watchdog.evaluate() == WatchdogStatus::Active);
-        let capture_ok = !expected_capture_device || capture_healthy;
-        let mon_ok = !expected_mon_device || mon_healthy;
-        if capture_ok && mon_ok && (capture_healthy || mon_healthy) {
+        if evaluate_supervisor_health(
+            expected_capture_device,
+            capture_healthy,
+            expected_vmic_device,
+            vmic_healthy,
+            expected_mon_device,
+            mon_healthy,
+        ) {
             backend_watchdog.record_heartbeat();
         } else {
             let _ = backend_watchdog.evaluate();
@@ -2239,6 +2425,16 @@ impl WasapiBackend {
             watchdog: Arc::new(CallbackWatchdog::new(DEFAULT_WATCHDOG_STALL_MS)),
             silent_zero: Arc::new(SilentZeroDetector::new(SILENT_ZERO_FRAMES_THRESHOLD)),
         }
+    }
+
+    /// Returns the lock-free callback watchdog for health monitoring.
+    pub fn watchdog(&self) -> &Arc<CallbackWatchdog> {
+        &self.watchdog
+    }
+
+    /// Returns the lock-free 500 ms silent-zero privacy mic detector.
+    pub fn silent_zero_detector(&self) -> &Arc<SilentZeroDetector> {
+        &self.silent_zero
     }
 
     /// Takes ownership of the `MixerControl` created by `WasapiBackend::new()` for command/telemetry routing.
@@ -2658,5 +2854,34 @@ mod tests {
         let _status = backend.watchdog_status();
         backend.stop().expect("stop WasapiBackend");
         assert!(matches!(backend.stop(), Err(BackendError::NotStarted)));
+    }
+
+    #[test]
+    fn supervisor_triggers_rebind_and_flags_unhealthy_when_virtual_mic_stalls() {
+        // Virtual mic expected (VB-Cable installed) + torn down on >500ms stall:
+        assert!(supervisor_has_missing_stream(
+            false, // capture alive
+            true,  // expected_vmic_device
+            true,  // vmic_stream torn down
+            false, // mon alive
+            false,
+            false,
+        ));
+        assert!(!evaluate_supervisor_health(
+            true,  // expected capture
+            true,  // capture healthy
+            true,  // expected vmic
+            false, // vmic stalled/missing!
+            true,  // expected mon
+            true,  // mon healthy
+        ));
+
+        // Once vmic rebinds and records heartbeat, aggregate health recovers cleanly:
+        assert!(!supervisor_has_missing_stream(false, true, false, false, false, false));
+        assert!(evaluate_supervisor_health(true, true, true, true, true, true));
+
+        // If VB-Cable is not installed on host, capture + monitor alone can be healthy:
+        assert!(!supervisor_has_missing_stream(false, false, true, false, false, false));
+        assert!(evaluate_supervisor_health(true, true, false, false, true, true));
     }
 }

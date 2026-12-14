@@ -471,7 +471,14 @@ export function PadGrid({
                   )
                 ) : (
                   <>
-                    LAN ·{' '}
+                    {typeof window !== 'undefined' &&
+                    (window.location.hostname === '127.0.0.1' ||
+                      window.location.hostname === 'localhost')
+                      ? 'USB Secure'
+                      : typeof window !== 'undefined' && window.isSecureContext
+                        ? 'LAN Secure'
+                        : 'LAN HTTP'}{' '}
+                    ·{' '}
                     <span className={styles.monoNum}>
                       {Math.round(audioHealth.sampleRateHz / 1000)} kHz
                     </span>
@@ -646,6 +653,7 @@ export function PadGrid({
                   bus={pad.bus}
                   category={pad.category}
                   lufs={pad.measured_lufs}
+                  lufsGainDb={pad.lufs_gain_db}
                   durationSec={pad.duration_ms / 1000}
                   peaks={pad.peak_waveform}
                   isPlaying={runtime?.isPlaying ?? false}

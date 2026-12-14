@@ -5,11 +5,11 @@ pub mod discovery;
 pub mod routes;
 pub mod ws;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use klipdeck_audio::backend::{CallbackWatchdog, SilentZeroDetector};
@@ -32,9 +32,9 @@ pub use discovery::{
 };
 pub use routes::{build_router, mime_type_for_path, sanitize_upload_filename};
 pub use ws::{
-    AudioHealthSnapshot, ClipWaveformSnapshot, RegisteredPadVoice, ServerState, StateSyncSnapshot,
-    DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_HEARTBEAT_TIMEOUT, DEFAULT_MAX_UPLOAD_BYTES,
-    VU_BROADCAST_INTERVAL,
+    AudioHealthSnapshot, ClipWaveformSnapshot, PairedDeviceInfo, PairedDeviceSession,
+    RegisteredPadVoice, ServerState, StateSyncSnapshot, DEFAULT_HEARTBEAT_INTERVAL,
+    DEFAULT_HEARTBEAT_TIMEOUT, DEFAULT_MAX_UPLOAD_BYTES, VU_BROADCAST_INTERVAL,
 };
 
 #[derive(Debug, Error)]
@@ -102,6 +102,22 @@ impl ServerHandle {
 
     pub fn session_token(&self) -> &str {
         &self.state.session_token
+    }
+
+    pub fn current_pairing_token(&self) -> Option<String> {
+        self.state.current_pairing_token()
+    }
+
+    pub fn rotate_pairing_token(&self) -> Option<String> {
+        self.state.rotate_pairing_token()
+    }
+
+    pub fn list_paired_devices(&self) -> Vec<PairedDeviceInfo> {
+        self.state.list_paired_devices()
+    }
+
+    pub fn revoke_paired_device(&self, device_id: &str) -> bool {
+        self.state.revoke_paired_device(device_id)
     }
 
     pub fn network_info(&self) -> &NetworkDiscoveryInfo {
@@ -237,8 +253,21 @@ pub async fn start_server(mut config: ServerConfig) -> Result<ServerHandle, Serv
         .take()
         .unwrap_or_else(|| Arc::new(MixerTelemetry::new()));
 
+    let mut allowed_hosts = HashSet::new();
+    allowed_hosts.insert("127.0.0.1".to_string());
+    allowed_hosts.insert("localhost".to_string());
+    allowed_hosts.insert("::1".to_string());
+    if let Some(ip) = pairing_qr.network.lan_ipv4 {
+        allowed_hosts.insert(ip.to_string().to_ascii_lowercase());
+    }
+    let (session_revoke_tx, _) = watch::channel(0_u64);
+
     let state = Arc::new(ServerState {
-        session_token: token,
+        session_token: token.clone(),
+        pairing_bootstrap_token: RwLock::new(Some(token)),
+        paired_devices: RwLock::new(HashMap::new()),
+        session_revoke_tx,
+        allowed_hosts: RwLock::new(allowed_hosts),
         bound_port: AtomicU16::new(port),
         active_clients: AtomicUsize::new(0),
         upload_dir: config.upload_dir,
@@ -257,6 +286,7 @@ pub async fn start_server(mut config: ServerConfig) -> Result<ServerHandle, Serv
         health_snapshot: RwLock::new(config.initial_health),
         clip_waveforms: RwLock::new(HashMap::new()),
         pad_voices: RwLock::new(HashMap::new()),
+        active_ws_tails: Mutex::new(Vec::new()),
     });
 
     tasks.push(ws::spawn_vu_broadcaster(

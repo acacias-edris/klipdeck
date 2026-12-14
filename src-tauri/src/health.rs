@@ -254,6 +254,7 @@ pub fn build_diagnostic_tone_payload() -> TriggerVoicePayload {
         gain_linear: 1.0,
         header_interleaved: Arc::from(build_diagnostic_tone_400ms()),
         tail_consumer: None,
+        tail_finished: None,
         loop_start_frame: None,
         loop_end_frame: None,
     }

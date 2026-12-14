@@ -12,6 +12,7 @@ export interface PadButtonProps {
   bus?: 'sfx' | 'ambience';
   category?: PadCategory;
   lufs: number;
+  lufsGainDb?: number;
   durationSec: number;
   peaks?: number[];
   hotkey?: string;
@@ -55,6 +56,7 @@ export const PadButton = memo(function PadButton({
   bus = 'sfx',
   category = bus === 'ambience' ? 'ambience' : 'reaction',
   lufs,
+  lufsGainDb = 0,
   durationSec,
   peaks = DEFAULT_PEAKS,
   hotkey,
@@ -77,7 +79,14 @@ export const PadButton = memo(function PadButton({
   const prefersReducedMotion = usePrefersReducedMotion();
   const isAmbience = bus === 'ambience';
   const suppressOledEffects = oledDim && disableAnimationsOnOledDim;
-  const showLufsWarning = Math.abs(lufs + 14.0) > 0.5;
+  const isUnmeasuredLufs = !Number.isFinite(lufs) || lufs <= -69.5;
+  const compensatedLufs =
+    !isUnmeasuredLufs && Number.isFinite(lufsGainDb) ? lufs + lufsGainDb : lufs;
+  const lufsTelemetryLabel = isUnmeasuredLufs
+    ? 'LUFS N/A'
+    : Math.abs(compensatedLufs + 14.0) > 0.5
+      ? `${compensatedLufs.toFixed(1)} LUFS`
+      : null;
   const bars = compact ? peaks.slice(0, 16) : peaks;
 
   const handleComplete = useCallback(() => {
@@ -188,24 +197,6 @@ export const PadButton = memo(function PadButton({
         aria-hidden="true"
       />
 
-      <div className={styles.waveformLayer} aria-hidden="true">
-        {bars.map((peak, index) => {
-          const normalized = Math.max(0.1, Math.min(1, peak));
-          return (
-            <span
-              key={index}
-              className={styles.waveBar}
-              style={{ height: `${Math.round(normalized * 100)}%` }}
-            />
-          );
-        })}
-        {isPlaying && !suppressOledEffects ? (
-          <span ref={playheadTrackRef} className={styles.playheadTrack}>
-            <span className={`${styles.playhead} ${isAmbience ? styles.playheadAmbience : ''}`} />
-          </span>
-        ) : null}
-      </div>
-
       <div className={styles.topRow}>
         <span className={`${styles.modePill} ${isAmbience ? styles.modePillAmbience : ''}`}>
           {PLAY_MODE_LABELS[mode]}
@@ -261,10 +252,28 @@ export const PadButton = memo(function PadButton({
 
       <span className={styles.title}>{title}</span>
 
+      <div className={styles.waveformLayer} aria-hidden="true">
+        {bars.map((peak, index) => {
+          const normalized = Math.max(0.14, Math.min(1, peak));
+          return (
+            <span
+              key={index}
+              className={styles.waveBar}
+              style={{ height: `${Math.round(normalized * 100)}%` }}
+            />
+          );
+        })}
+        {isPlaying && !suppressOledEffects ? (
+          <span ref={playheadTrackRef} className={styles.playheadTrack}>
+            <span className={`${styles.playhead} ${isAmbience ? styles.playheadAmbience : ''}`} />
+          </span>
+        ) : null}
+      </div>
+
       <div className={styles.bottomRow}>
         <span className={styles.categoryLabel}>
-          {showLufsWarning ? (
-            <span className={styles.lufsAlert}>{lufs.toFixed(1)} LUFS</span>
+          {lufsTelemetryLabel ? (
+            <span className={styles.lufsTelemetry}>{lufsTelemetryLabel}</span>
           ) : chokeGroup && !compact ? (
             chokeGroup
           ) : (

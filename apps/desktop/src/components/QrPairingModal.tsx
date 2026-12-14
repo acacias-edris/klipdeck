@@ -4,6 +4,8 @@ import {
   formatIpcError,
   getPairingInfo,
   isTauriRuntime,
+  revokePairedDevice,
+  rotatePairingToken,
 } from '../api/tauriClient';
 import type { AdbBridgeReport, PairingInfoDto, PreviewMode } from '../types/ipc';
 import { handleTablistKeyDown, useModalFocusTrap } from '../utils/a11y';
@@ -28,7 +30,27 @@ const PREVIEW_PAIRING_INFO: PairingInfoDto = {
   active_clients: 1,
   adb_status: 'no_devices',
   adb_message: 'Connect an Android phone via USB and select Enable USB Mode.',
+  token_consumed: false,
+  paired_devices: [
+    {
+      device_id: 'dev-preview-1',
+      label: 'Android Phone (Preview)',
+      created_at_ms: 1700000000000,
+    },
+  ],
 };
+
+function maskTokenUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.searchParams.has('token')) {
+      parsed.searchParams.set('token', '********');
+    }
+    return parsed.toString();
+  } catch {
+    return rawUrl.replace(/([?&]token=)[^&]+/i, '$1********');
+  }
+}
 
 export const QrPairingModal = memo(function QrPairingModal({
   isOpen,
@@ -37,6 +59,9 @@ export const QrPairingModal = memo(function QrPairingModal({
 }: QrPairingModalProps) {
   const [info, setInfo] = useState<PairingInfoDto | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [rotatingQr, setRotatingQr] = useState(false);
+  const [revokingDeviceId, setRevokingDeviceId] = useState<string | null>(null);
+  const [revealTokens, setRevealTokens] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [qrTab, setQrTab] = useState<'lan' | 'usb'>('lan');
   const [copiedTarget, setCopiedTarget] = useState<'lan' | 'usb' | null>(null);
@@ -49,47 +74,51 @@ export const QrPairingModal = memo(function QrPairingModal({
 
   useModalFocusTrap(isOpen, modalRef, closeBtnRef);
 
-  const loadPairing = useCallback(async () => {
-    if (previewMode || !isTauriRuntime()) {
-      setIsLoading(false);
-      if (previewMode) {
-        setErrorMsg(null);
-        setInfo(PREVIEW_PAIRING_INFO);
-      } else {
-        setInfo(null);
-        setErrorMsg(
-          'Desktop runtime is unavailable. Launch KlipDeck to generate a 256-bit pairing QR.',
-        );
+  const loadPairing = useCallback(
+    async (rotate = false) => {
+      if (previewMode || !isTauriRuntime()) {
+        setIsLoading(false);
+        if (previewMode) {
+          setErrorMsg(null);
+          setInfo(PREVIEW_PAIRING_INFO);
+        } else {
+          setInfo(null);
+          setErrorMsg(
+            'Desktop runtime is unavailable. Launch KlipDeck to generate a 256-bit pairing QR.',
+          );
+        }
+        return;
       }
-      return;
-    }
 
-    setIsLoading(true);
-    setErrorMsg(null);
-    try {
-      const next = await getPairingInfo();
-      setInfo(next);
-      setQrTab((prev) => {
-        if (prev === 'lan' && !next.lan_qr_svg) return 'usb';
-        return prev;
-      });
-    } catch (err) {
-      setErrorMsg(formatIpcError(err));
-    } finally {
-      setIsLoading(false);
-    }
-  }, [previewMode]);
+      setIsLoading(true);
+      setErrorMsg(null);
+      try {
+        const next = await getPairingInfo(rotate);
+        setInfo(next);
+        setQrTab((prev) => {
+          if (prev === 'lan' && !next.lan_qr_svg) return 'usb';
+          return prev;
+        });
+      } catch (err) {
+        setErrorMsg(formatIpcError(err));
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [previewMode],
+  );
 
   useEffect(() => {
     if (!isOpen) return;
     setUsbReport(null);
     setCopiedTarget(null);
-    void loadPairing();
+    setRevealTokens(false);
+    void loadPairing(true);
 
     // Refresh connected phone count cleanly while modal is open in live mode
     if (!previewMode && isTauriRuntime()) {
       const timer = window.setInterval(() => {
-        void getPairingInfo()
+        void getPairingInfo(false)
           .then((next) => setInfo(next))
           .catch(() => {});
       }, 2500);
@@ -139,7 +168,7 @@ export const QrPairingModal = memo(function QrPairingModal({
       if (report.status === 'ready') {
         setQrTab('usb');
       }
-      const updated = await getPairingInfo();
+      const updated = await getPairingInfo(false);
       setInfo(updated);
     } catch (err) {
       setErrorMsg(formatIpcError(err));
@@ -147,6 +176,59 @@ export const QrPairingModal = memo(function QrPairingModal({
       setUsbLoading(false);
     }
   }, [previewMode]);
+
+  const handleRotateQr = useCallback(async () => {
+    if (previewMode || !isTauriRuntime()) {
+      setInfo((prev) =>
+        prev
+          ? {
+              ...prev,
+              token_consumed: false,
+            }
+          : PREVIEW_PAIRING_INFO,
+      );
+      return;
+    }
+    setRotatingQr(true);
+    setErrorMsg(null);
+    try {
+      const next = await rotatePairingToken();
+      setInfo(next);
+    } catch (err) {
+      setErrorMsg(formatIpcError(err));
+    } finally {
+      setRotatingQr(false);
+    }
+  }, [previewMode]);
+
+  const handleRevokeDevice = useCallback(
+    async (deviceId: string) => {
+      if (previewMode || !isTauriRuntime()) {
+        setInfo((prev) =>
+          prev
+            ? {
+                ...prev,
+                paired_devices: prev.paired_devices.filter((d) => d.device_id !== deviceId),
+                active_clients: Math.max(0, prev.active_clients - 1),
+              }
+            : prev,
+        );
+        return;
+      }
+      setRevokingDeviceId(deviceId);
+      setErrorMsg(null);
+      try {
+        await revokePairedDevice(deviceId);
+        const refreshed = await getPairingInfo(false);
+        setInfo(refreshed);
+      } catch (err) {
+        setErrorMsg(formatIpcError(err));
+      } finally {
+        setRevokingDeviceId(null);
+      }
+    },
+    [previewMode],
+  );
 
   if (!isOpen) return null;
 
@@ -290,7 +372,7 @@ export const QrPairingModal = memo(function QrPairingModal({
                   role="tabpanel"
                   aria-labelledby={qrTab === 'lan' ? 'qr-tab-lan' : 'qr-tab-usb'}
                 >
-                  {activeQrSvg ? (
+                  {activeQrSvg && !info.token_consumed ? (
                     <div className={styles.qrFrame}>
                       <img
                         src={`data:image/svg+xml;utf8,${encodeURIComponent(activeQrSvg)}`}
@@ -305,23 +387,88 @@ export const QrPairingModal = memo(function QrPairingModal({
                       />
                     </div>
                   ) : (
-                    <div className={styles.qrFallback} aria-label="Preview QR placeholder">
-                      <span className={styles.qrFallbackBadge}>QR</span>
+                    <div
+                      className={styles.qrFallback}
+                      aria-label={
+                        info.token_consumed
+                          ? 'One-time pairing QR used'
+                          : 'Preview QR placeholder'
+                      }
+                    >
+                      <span className={styles.qrFallbackBadge}>
+                        {info.token_consumed ? 'USED' : 'QR'}
+                      </span>
                       <span className={styles.qrFallbackLabel}>
-                        {qrTab === 'lan' ? 'LAN Preview' : 'USB Preview'}
+                        {info.token_consumed
+                          ? 'One-time code redeemed'
+                          : qrTab === 'lan'
+                            ? 'LAN Preview'
+                            : 'USB Preview'}
                       </span>
                     </div>
                   )}
                 </div>
+
+                <button
+                  type="button"
+                  className={styles.rotateQrBtn}
+                  disabled={rotatingQr}
+                  onClick={() => void handleRotateQr()}
+                >
+                  {rotatingQr
+                    ? 'Rotating…'
+                    : info.token_consumed
+                      ? 'New Pairing QR'
+                      : 'Rotate QR Code'}
+                </button>
               </div>
 
               <div className={styles.detailsColumn}>
+                <div className={styles.tokenVisibilityBar}>
+                  <span className={styles.tokenVisibilityCopy}>
+                    One-time pairing URLs are masked by default
+                  </span>
+                  <button
+                    type="button"
+                    className={styles.revealBtn}
+                    aria-pressed={revealTokens}
+                    onClick={() => setRevealTokens((prev) => !prev)}
+                  >
+                    {revealTokens ? 'Hide Token' : 'Reveal Token'}
+                  </button>
+                </div>
+
                 <div className={styles.endpointBlock}>
                   <div className={styles.endpointHeader}>
                     <span className={styles.endpointLabel}>
-                      LAN URL (Port <span className={styles.monoNum}>{info.port}</span>)
+                      USB ADB Reverse URL ·{' '}
+                      <span className={styles.secureTag}>Recommended (127.0.0.1 Secure)</span>
                     </span>
-                    {info.lan_url ? (
+                    <button
+                      type="button"
+                      className={styles.copyBtn}
+                      disabled={info.token_consumed}
+                      onClick={() => void handleCopy('usb', info.usb_url)}
+                    >
+                      {copiedTarget === 'usb' ? 'Copied' : 'Copy URL'}
+                    </button>
+                  </div>
+                  <code className={styles.codeBox}>
+                    {info.token_consumed
+                      ? 'One-time token redeemed — click "New Pairing QR" to pair another phone'
+                      : revealTokens
+                        ? info.usb_url
+                        : maskTokenUrl(info.usb_url)}
+                  </code>
+                </div>
+
+                <div className={styles.endpointBlock}>
+                  <div className={styles.endpointHeader}>
+                    <span className={styles.endpointLabel}>
+                      LAN Wi-Fi URL (Port <span className={styles.monoNum}>{info.port}</span> ·
+                      Local HTTP)
+                    </span>
+                    {info.lan_url && !info.token_consumed ? (
                       <button
                         type="button"
                         className={styles.copyBtn}
@@ -332,22 +479,14 @@ export const QrPairingModal = memo(function QrPairingModal({
                     ) : null}
                   </div>
                   <code className={styles.codeBox}>
-                    {info.lan_url ?? 'Unavailable — no non-VPN LAN IPv4 found'}
+                    {info.token_consumed
+                      ? 'One-time token redeemed'
+                      : info.lan_url
+                        ? revealTokens
+                          ? info.lan_url
+                          : maskTokenUrl(info.lan_url)
+                        : 'Unavailable — no non-VPN LAN IPv4 found'}
                   </code>
-                </div>
-
-                <div className={styles.endpointBlock}>
-                  <div className={styles.endpointHeader}>
-                    <span className={styles.endpointLabel}>USB ADB Reverse URL</span>
-                    <button
-                      type="button"
-                      className={styles.copyBtn}
-                      onClick={() => void handleCopy('usb', info.usb_url)}
-                    >
-                      {copiedTarget === 'usb' ? 'Copied' : 'Copy URL'}
-                    </button>
-                  </div>
-                  <code className={styles.codeBox}>{info.usb_url}</code>
                 </div>
 
                 <div className={styles.usbActions}>
@@ -376,6 +515,29 @@ export const QrPairingModal = memo(function QrPairingModal({
                     </div>
                   ) : null}
                 </div>
+
+                {info.paired_devices.length > 0 ? (
+                  <div className={styles.pairedDevicesSection}>
+                    <span className={styles.pairedDevicesTitle}>
+                      Paired Devices (<span className={styles.monoNum}>{info.paired_devices.length}</span>)
+                    </span>
+                    <ul className={styles.pairedDevicesList}>
+                      {info.paired_devices.map((device) => (
+                        <li key={device.device_id} className={styles.pairedDeviceRow}>
+                          <span className={styles.pairedDeviceLabel}>{device.label}</span>
+                          <button
+                            type="button"
+                            className={styles.revokeBtn}
+                            disabled={revokingDeviceId === device.device_id}
+                            onClick={() => void handleRevokeDevice(device.device_id)}
+                          >
+                            {revokingDeviceId === device.device_id ? 'Revoking…' : 'Revoke'}
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
               </div>
             </div>
           </>

@@ -18,8 +18,8 @@ use klipdeck_audio::decoder::{
     load_clip_header, start_tail_stream, CachedClipHeader, TailStreamHandle,
 };
 use klipdeck_audio::mixer::{
-    db_to_linear, hash_id, AudioMixer, MixerCommand, RetiredVoiceResources, TriggerVoicePayload,
-    DEFAULT_DUCKING_DB,
+    db_to_linear, hash_id, sanitize_bus_gain_db, sanitize_ducking_db, AudioMixer, MixerCommand,
+    RetiredVoiceResources, TriggerVoicePayload, DEFAULT_DUCKING_DB,
 };
 use klipdeck_audio::INTERNAL_SAMPLE_RATE_HZ;
 use klipdeck_core::db::Database;
@@ -32,7 +32,7 @@ use klipdeck_core::DEFAULT_SERVER_PORT;
 use klipdeck_server::{
     build_pairing_qr_bundle, check_adb_devices, sanitize_upload_filename, setup_adb_reverse,
     start_server, AdbBridgeReport, AdbBridgeStatus, AudioHealthSnapshot, ClipWaveformSnapshot,
-    RegisteredPadVoice, ServerConfig, ServerHandle, StateSyncSnapshot,
+    PairedDeviceInfo, RegisteredPadVoice, ServerConfig, ServerHandle, StateSyncSnapshot,
 };
 use ringbuf::traits::{Consumer as _, Split as _};
 use ringbuf::{HeapCons, HeapRb};
@@ -78,6 +78,8 @@ pub struct PairingInfoDto {
     pub active_clients: usize,
     pub adb_status: AdbBridgeStatus,
     pub adb_message: String,
+    pub token_consumed: bool,
+    pub paired_devices: Vec<PairedDeviceInfo>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -467,6 +469,8 @@ impl AppState {
                         mode: pad.mode,
                         gain_linear: db_to_linear(pad.lufs_gain_db + pad.user_gain_db),
                         header_interleaved: Arc::clone(&hdr.header_interleaved),
+                        total_frames: hdr.total_frames,
+                        source_path: Some(hdr.source_path.clone()),
                         loop_start_frame: pad
                             .loop_start_ms
                             .map(|ms| ((ms as usize) * INTERNAL_SAMPLE_RATE_HZ as usize) / 1000),
@@ -652,6 +656,7 @@ impl AppState {
             }
         }
 
+        let tail_finished = tail_handle_opt.as_ref().map(|h| Arc::clone(&h.finished));
         let payload = TriggerVoicePayload {
             pad_hash: hash_id(&pad.id),
             choke_hash: pad.choke_group.as_deref().map(hash_id),
@@ -660,6 +665,7 @@ impl AppState {
             gain_linear: db_to_linear(pad.lufs_gain_db + pad.user_gain_db),
             header_interleaved: Arc::clone(&header.header_interleaved),
             tail_consumer,
+            tail_finished,
             loop_start_frame: pad
                 .loop_start_ms
                 .map(|ms| ((ms as usize) * INTERNAL_SAMPLE_RATE_HZ as usize) / 1000),
@@ -823,6 +829,8 @@ impl AppState {
     }
 
     async fn exec_panic_stop_all(&self, app: &AppHandle) -> Result<(), String> {
+        // R9: Set dedicated atomic panic flag immediately so full queues never swallow Panic Stop.
+        self.telemetry.panic_requested.store(true, Ordering::Release);
         self.send_mixer_cmd(MixerCommand::PanicStopAll);
         self.force_release_ptt();
 
@@ -863,21 +871,25 @@ impl AppState {
         gain_db: f32,
         muted: bool,
     ) -> Result<(), String> {
+        if !gain_db.is_finite() {
+            return Err("invalid non-finite bus gain_db".to_string());
+        }
+        let clamped_gain_db = sanitize_bus_gain_db(gain_db);
         self.send_mixer_cmd(MixerCommand::SetBusGain {
             bus,
-            gain_db,
+            gain_db: clamped_gain_db,
             muted,
         });
 
         let bus_states_snapshot = {
             let mut engine = self.engine.write().await;
             if let Some(entry) = engine.bus_states.iter_mut().find(|b| b.bus == bus) {
-                entry.gain_db = gain_db;
+                entry.gain_db = clamped_gain_db;
                 entry.muted = muted;
             } else {
                 engine.bus_states.push(BusGainState {
                     bus,
-                    gain_db,
+                    gain_db: clamped_gain_db,
                     muted,
                 });
             }
@@ -899,9 +911,15 @@ impl AppState {
         enabled: bool,
         attenuation_db: Option<f32>,
     ) -> Result<(), String> {
+        if let Some(att) = attenuation_db {
+            if !att.is_finite() {
+                return Err("invalid non-finite ducking attenuation_db".to_string());
+            }
+        }
         let (att_db, updated_profile) = {
             let mut engine = self.engine.write().await;
-            let att = attenuation_db.unwrap_or(engine.ducking_attenuation_db);
+            let raw_att = attenuation_db.unwrap_or(engine.ducking_attenuation_db);
+            let att = sanitize_ducking_db(raw_att);
             engine.auto_ducking_enabled = enabled;
             engine.ducking_attenuation_db = att;
             let active_id = engine.active_profile_id.clone();
@@ -1061,6 +1079,8 @@ impl AppState {
                 mode: pad.mode,
                 gain_linear: db_to_linear(pad.lufs_gain_db + pad.user_gain_db),
                 header_interleaved: Arc::clone(&header.header_interleaved),
+                total_frames: header.total_frames,
+                source_path: Some(header.source_path.clone()),
                 loop_start_frame: None,
                 loop_end_frame: None,
             });
@@ -1460,6 +1480,8 @@ impl AppState {
                 mode: pad.mode,
                 gain_linear: db_to_linear(pad.lufs_gain_db + pad.user_gain_db),
                 header_interleaved: Arc::clone(&header.header_interleaved),
+                total_frames: header.total_frames,
+                source_path: Some(header.source_path.clone()),
                 loop_start_frame: None,
                 loop_end_frame: None,
             });
@@ -1666,6 +1688,7 @@ async fn set_rnnoise_enabled(
         let mut engine = state.engine.write().await;
         engine.rnnoise_enabled = enabled;
     }
+    state.send_mixer_cmd(MixerCommand::SetDenoiserEnabled { enabled });
     let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
     db.set_setting(SETTING_RNNOISE_ENABLED, &enabled.to_string())
         .map_err(|e| e.to_string())?;
@@ -2254,6 +2277,8 @@ async fn update_pad_metadata(
                 mode: pad.mode,
                 gain_linear: db_to_linear(pad.lufs_gain_db + pad.user_gain_db),
                 header_interleaved: Arc::clone(&hdr.header_interleaved),
+                total_frames: hdr.total_frames,
+                source_path: Some(hdr.source_path.clone()),
                 loop_start_frame: pad
                     .loop_start_ms
                     .map(|ms| ((ms as usize) * INTERNAL_SAMPLE_RATE_HZ as usize) / 1000),
@@ -2493,37 +2518,85 @@ async fn import_klipdeck_pack_bytes(
 }
 
 #[tauri::command]
-async fn get_pairing_info(state: State<'_, Arc<AppState>>) -> Result<PairingInfoDto, String> {
-    let (port, token, active_clients, fallback_qr) = {
+async fn get_pairing_info(
+    state: State<'_, Arc<AppState>>,
+    rotate: Option<bool>,
+) -> Result<PairingInfoDto, String> {
+    let (port, token_opt, token_consumed, paired_devices, active_clients) = {
         let guard = state.server.lock().await;
         let handle = guard
             .as_ref()
             .ok_or_else(|| "embedded pairing server is not running".to_string())?;
+        let tok = if rotate.unwrap_or(false) {
+            handle.rotate_pairing_token()
+        } else {
+            handle.current_pairing_token()
+        };
+        let consumed = tok.is_none();
         (
             handle.port(),
-            handle.session_token().to_string(),
+            tok,
+            consumed,
+            handle.list_paired_devices(),
             handle.active_clients(),
-            handle.pairing_qr().clone(),
         )
     };
 
-    let bundle = build_pairing_qr_bundle(port, &token).unwrap_or(fallback_qr);
+    let active_tok = token_opt.unwrap_or_default();
+    let bundle = build_pairing_qr_bundle(port, &active_tok).map_err(|e| e.to_string())?;
     let adb = check_adb_devices(port).await;
 
     Ok(PairingInfoDto {
         port,
-        token: bundle.token,
-        lan_url: bundle.lan_url,
-        lan_qr_svg: bundle.lan_qr_svg,
-        usb_url: bundle.usb_url,
-        usb_qr_svg: bundle.usb_qr_svg,
+        token: if token_consumed { String::new() } else { bundle.token },
+        lan_url: if token_consumed { None } else { bundle.lan_url },
+        lan_qr_svg: if token_consumed { None } else { bundle.lan_qr_svg },
+        usb_url: if token_consumed {
+            format!("http://127.0.0.1:{port}/")
+        } else {
+            bundle.usb_url
+        },
+        usb_qr_svg: if token_consumed {
+            String::new()
+        } else {
+            bundle.usb_qr_svg
+        },
         vpn_detected: bundle.network.vpn_detected,
         vpn_interfaces: bundle.network.vpn_interfaces,
         vpn_warning: bundle.network.vpn_warning,
         active_clients,
         adb_status: adb.status,
         adb_message: adb.message,
+        token_consumed,
+        paired_devices,
     })
+}
+
+#[tauri::command]
+async fn rotate_pairing_token(state: State<'_, Arc<AppState>>) -> Result<PairingInfoDto, String> {
+    get_pairing_info(state, Some(true)).await
+}
+
+#[tauri::command]
+async fn list_paired_devices(state: State<'_, Arc<AppState>>) -> Result<Vec<PairedDeviceInfo>, String> {
+    let guard = state.server.lock().await;
+    let handle = guard
+        .as_ref()
+        .ok_or_else(|| "embedded pairing server is not running".to_string())?;
+    Ok(handle.list_paired_devices())
+}
+
+#[tauri::command]
+async fn revoke_paired_device(
+    state: State<'_, Arc<AppState>>,
+    device_id: String,
+) -> Result<Vec<PairedDeviceInfo>, String> {
+    let guard = state.server.lock().await;
+    let handle = guard
+        .as_ref()
+        .ok_or_else(|| "embedded pairing server is not running".to_string())?;
+    let _ = handle.revoke_paired_device(&device_id);
+    Ok(handle.list_paired_devices())
 }
 
 #[tauri::command]
@@ -2753,6 +2826,18 @@ fn spawn_background_orchestration(
     mut cmd_rx_opt: Option<mpsc::Receiver<ClientCommand>>,
     mut forwarder_handle: Option<tauri::async_runtime::JoinHandle<()>>,
 ) {
+    // R5: Dedicated non-audio OS reclaim thread draining `retired_rx` cleanly off audio & Tokio.
+    let reclaim_state = Arc::clone(&state);
+    let _ = std::thread::Builder::new()
+        .name("klipdeck-retired-reclaim".to_string())
+        .spawn(move || {
+            while !reclaim_state.cleaned_up.load(Ordering::Acquire) {
+                reclaim_state.drain_retired_resources();
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            reclaim_state.drain_retired_resources();
+        });
+
     let state_clone = Arc::clone(&state);
     let app_clone = app.clone();
 
@@ -3179,6 +3264,8 @@ fn initialize_app_state(app: &AppHandle) -> Result<(), String> {
             mixer,
             Some(clipper_tap),
         );
+        let wd = Some(Arc::clone(wasapi.watchdog()));
+        let sz = Some(Arc::clone(wasapi.silent_zero_detector()));
         let started = match wasapi.start(AudioBackendConfig::default()) {
             Ok(()) => {
                 info!("WASAPI audio backend started cleanly");
@@ -3196,8 +3283,8 @@ fn initialize_app_state(app: &AppHandle) -> Result<(), String> {
                 inner: wasapi,
                 started,
             },
-            None,
-            None,
+            wd,
+            sz,
         )
     };
 
@@ -3441,6 +3528,9 @@ pub fn run() {
             import_klipdeck_pack,
             import_klipdeck_pack_bytes,
             get_pairing_info,
+            rotate_pairing_token,
+            list_paired_devices,
+            revoke_paired_device,
             enable_usb_bridge,
             run_audio_health_check,
             get_ptt_config,

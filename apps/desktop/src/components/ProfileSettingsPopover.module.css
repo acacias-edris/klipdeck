@@ -460,7 +460,16 @@
   white-space: nowrap;
 }
 
+.ruleSelectWrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
 .profileSelect {
+  width: 100%;
+  min-width: 0;
   min-height: 30px;
   padding: 4px 8px;
   border-radius: var(--radius-sm);
@@ -469,6 +478,17 @@
   color: var(--text-primary);
   font-family: var(--font-ui);
   font-size: var(--text-xs);
+}
+
+.profileSelectMissing {
+  border-color: var(--status-warning);
+}
+
+.ruleMissingNote {
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: var(--text-xs);
+  line-height: var(--leading-tight);
 }
 
 .closeBtn:focus-visible,

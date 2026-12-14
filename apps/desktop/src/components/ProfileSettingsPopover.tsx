@@ -334,23 +334,32 @@ export const ProfileSettingsPopover = memo(function ProfileSettingsPopover({
                       <span className={styles.ruleAppName}>{rule.app_name}</span>
                     </label>
                     <code className={styles.rulePattern}>{rule.window_title_pattern}</code>
-                    <select
-                      aria-label={`Target profile for ${rule.app_name}`}
-                      className={styles.profileSelect}
-                      value={rule.target_profile_id}
-                      onChange={(e) => onChangeRuleTargetProfile(rule.id, e.target.value)}
-                    >
+                    <div className={styles.ruleSelectWrap}>
+                      <select
+                        aria-label={`Target profile for ${rule.app_name}`}
+                        className={`${styles.profileSelect} ${
+                          !hasBoundProfile ? styles.profileSelectMissing : ''
+                        }`}
+                        value={rule.target_profile_id}
+                        onChange={(e) => onChangeRuleTargetProfile(rule.id, e.target.value)}
+                      >
+                        {!hasBoundProfile ? (
+                          <option value={rule.target_profile_id}>
+                            Unlinked ({rule.target_profile_id})
+                          </option>
+                        ) : null}
+                        {profiles.map((profile) => (
+                          <option key={profile.id} value={profile.id}>
+                            {profile.name}
+                          </option>
+                        ))}
+                      </select>
                       {!hasBoundProfile ? (
-                        <option value={rule.target_profile_id}>
-                          {rule.target_profile_id} (Not created)
-                        </option>
+                        <span className={styles.ruleMissingNote}>
+                          Profile missing — create or pick one above
+                        </span>
                       ) : null}
-                      {profiles.map((profile) => (
-                        <option key={profile.id} value={profile.id}>
-                          {profile.name}
-                        </option>
-                      ))}
-                    </select>
+                    </div>
                   </div>
                 );
               })}

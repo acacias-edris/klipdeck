@@ -15,14 +15,21 @@ use klipdeck_core::protocol::{BusId, PadBus, PlayMode};
 use ringbuf::traits::*;
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 
-use crate::denoise::VocalDenoiser;
+use crate::denoise::{enable_ftz_daz, flush_denormal, VocalDenoiser};
 
 pub const MAX_SFX_VOICES: usize = 16;
 pub const MAX_AMBIENCE_VOICES: usize = 4;
-pub const MAX_TOTAL_VOICES: usize = MAX_SFX_VOICES + MAX_AMBIENCE_VOICES;
+const SFX_FADE_HEADROOM_SLOTS: usize = 4;
+const AMBIENCE_FADE_HEADROOM_SLOTS: usize = 2;
+pub const SFX_SLOT_POOL: usize = MAX_SFX_VOICES + SFX_FADE_HEADROOM_SLOTS;
+pub const AMBIENCE_SLOT_POOL: usize = MAX_AMBIENCE_VOICES + AMBIENCE_FADE_HEADROOM_SLOTS;
+pub const MAX_TOTAL_VOICES: usize = SFX_SLOT_POOL + AMBIENCE_SLOT_POOL;
 
 /// 5 ms de-click fade at 48 kHz = 240 samples.
 pub const DECLICK_FADE_SAMPLES: usize = 240;
+
+/// Short lookahead for 4x oversampled true-peak brickwall limiter (32 frames ~= 0.67 ms @ 48 kHz).
+pub const LIMITER_LOOKAHEAD_FRAMES: usize = 32;
 
 /// -1.0 dBTP brickwall ceiling: 10^(-1.0 / 20.0) = 0.89125094.
 pub const BRICKWALL_CEILING_LINEAR: f32 = 0.891_250_94;
@@ -30,7 +37,44 @@ pub const BRICKWALL_CEILING_LINEAR: f32 = 0.891_250_94;
 /// Default sidechain ducking attenuation (-10.0 dB).
 pub const DEFAULT_DUCKING_DB: f32 = -10.0;
 
+pub const MIN_BUS_GAIN_DB: f32 = -90.0;
+pub const MAX_BUS_GAIN_DB: f32 = 12.0;
+pub const MIN_DUCKING_DB: f32 = -40.0;
+pub const MAX_DUCKING_DB: f32 = 0.0;
+pub const MAX_PAD_GAIN_LINEAR: f32 = 4.0;
+
 const MIC_CHUNK_FRAMES: usize = 4096;
+const RETIRED_QUEUE_CAPACITY: usize = 1024;
+
+/// Clamps and sanitizes bus gain dB into `[-90.0, +12.0]` dB (non-finite -> `-90.0` mute floor).
+#[inline]
+pub fn sanitize_bus_gain_db(db: f32) -> f32 {
+    if db.is_finite() {
+        db.clamp(MIN_BUS_GAIN_DB, MAX_BUS_GAIN_DB)
+    } else {
+        MIN_BUS_GAIN_DB
+    }
+}
+
+/// Clamps and sanitizes sidechain ducking attenuation into `[-40.0, 0.0]` dB (never boosts).
+#[inline]
+pub fn sanitize_ducking_db(db: f32) -> f32 {
+    if db.is_finite() {
+        db.clamp(MIN_DUCKING_DB, MAX_DUCKING_DB)
+    } else {
+        DEFAULT_DUCKING_DB
+    }
+}
+
+/// Clamps and sanitizes linear per-pad gain into `[0.0, MAX_PAD_GAIN_LINEAR]`.
+#[inline]
+pub fn sanitize_pad_gain_linear(gain: f32) -> f32 {
+    if gain.is_finite() {
+        gain.clamp(0.0, MAX_PAD_GAIN_LINEAR)
+    } else {
+        0.0
+    }
+}
 
 #[inline]
 pub fn db_to_linear(db: f32) -> f32 {
@@ -71,8 +115,100 @@ fn sanitize_sample(sample: f32) -> f32 {
 }
 
 #[inline]
-fn brickwall_limit(sample: f32) -> f32 {
-    sanitize_sample(sample).clamp(-BRICKWALL_CEILING_LINEAR, BRICKWALL_CEILING_LINEAR)
+fn cubic_catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * y1)
+        + (-y0 + y2) * t
+        + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
+        + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3)
+}
+
+/// Zero-allocation short-lookahead 4x oversampled `-1.0 dBTP` stereo true-peak limiter.
+struct TruePeakLimiter {
+    delay_l: [f32; LIMITER_LOOKAHEAD_FRAMES],
+    delay_r: [f32; LIMITER_LOOKAHEAD_FRAMES],
+    write_idx: usize,
+    hist_l: [f32; 4],
+    hist_r: [f32; 4],
+    envelope_gain: f32,
+    attack_coeff: f32,
+    release_coeff: f32,
+}
+
+impl TruePeakLimiter {
+    fn new() -> Self {
+        let sr = crate::INTERNAL_SAMPLE_RATE_HZ as f32;
+        let attack_coeff = 1.0 - (-1.0 / (LIMITER_LOOKAHEAD_FRAMES as f32 * 0.25)).exp();
+        let release_coeff = 1.0 - (-1.0 / (sr * 0.050)).exp();
+        Self {
+            delay_l: [0.0; LIMITER_LOOKAHEAD_FRAMES],
+            delay_r: [0.0; LIMITER_LOOKAHEAD_FRAMES],
+            write_idx: 0,
+            hist_l: [0.0; 4],
+            hist_r: [0.0; 4],
+            envelope_gain: 1.0,
+            attack_coeff,
+            release_coeff,
+        }
+    }
+
+    #[inline]
+    fn estimate_true_peak_4x(hist: &[f32; 4]) -> f32 {
+        let mut peak = hist[1].abs().max(hist[2].abs());
+        for &t in &[0.25_f32, 0.50_f32, 0.75_f32] {
+            peak = peak.max(cubic_catmull_rom(hist[0], hist[1], hist[2], hist[3], t).abs());
+        }
+        peak
+    }
+
+    #[inline]
+    fn process_stereo_frame(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
+        let clean_l = sanitize_sample(in_l);
+        let clean_r = sanitize_sample(in_r);
+
+        self.hist_l[0] = self.hist_l[1];
+        self.hist_l[1] = self.hist_l[2];
+        self.hist_l[2] = self.hist_l[3];
+        self.hist_l[3] = clean_l;
+
+        self.hist_r[0] = self.hist_r[1];
+        self.hist_r[1] = self.hist_r[2];
+        self.hist_r[2] = self.hist_r[3];
+        self.hist_r[3] = clean_r;
+
+        let tp_l = Self::estimate_true_peak_4x(&self.hist_l);
+        let tp_r = Self::estimate_true_peak_4x(&self.hist_r);
+        let peak = tp_l.max(tp_r).max(clean_l.abs()).max(clean_r.abs());
+
+        let target_gain = if peak > BRICKWALL_CEILING_LINEAR && peak > 1e-12 {
+            (BRICKWALL_CEILING_LINEAR / peak).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+
+        let coeff = if target_gain < self.envelope_gain {
+            self.attack_coeff
+        } else {
+            self.release_coeff
+        };
+        self.envelope_gain = flush_denormal(
+            self.envelope_gain + coeff * (target_gain - self.envelope_gain),
+        )
+        .clamp(0.0, 1.0);
+
+        let delayed_l = self.delay_l[self.write_idx];
+        let delayed_r = self.delay_r[self.write_idx];
+        self.delay_l[self.write_idx] = clean_l;
+        self.delay_r[self.write_idx] = clean_r;
+        self.write_idx = (self.write_idx + 1) % LIMITER_LOOKAHEAD_FRAMES;
+
+        let out_l = (delayed_l * self.envelope_gain)
+            .clamp(-BRICKWALL_CEILING_LINEAR, BRICKWALL_CEILING_LINEAR);
+        let out_r = (delayed_r * self.envelope_gain)
+            .clamp(-BRICKWALL_CEILING_LINEAR, BRICKWALL_CEILING_LINEAR);
+        (flush_denormal(out_l), flush_denormal(out_r))
+    }
 }
 
 pub struct TriggerVoicePayload {
@@ -83,6 +219,7 @@ pub struct TriggerVoicePayload {
     pub gain_linear: f32,
     pub header_interleaved: Arc<[f32]>,
     pub tail_consumer: Option<HeapCons<f32>>,
+    pub tail_finished: Option<Arc<AtomicBool>>,
     pub loop_start_frame: Option<usize>,
     pub loop_end_frame: Option<usize>,
 }
@@ -95,6 +232,7 @@ pub enum MixerCommand {
     SetBusGain { bus: BusId, gain_db: f32, muted: bool },
     SetAutoDucking { enabled: bool, attenuation_db: f32 },
     SetMonitorSelfMicMuted { muted: bool },
+    SetDenoiserEnabled { enabled: bool },
     /// Plays a short, soft confirmation tone strictly to Local Monitor Out (never Virtual Mic).
     PlayMonitorChime { ascending: bool },
 }
@@ -116,6 +254,8 @@ pub struct MixerTelemetry {
     pub monitor_peak_r_bits: AtomicU32,
     pub ducking_active: AtomicBool,
     pub active_voices: AtomicU32,
+    pub panic_requested: AtomicBool,
+    pub dropped_retired_count: AtomicU32,
 }
 
 impl MixerTelemetry {
@@ -132,6 +272,8 @@ impl MixerTelemetry {
             monitor_peak_r_bits: AtomicU32::new(zero),
             ducking_active: AtomicBool::new(false),
             active_voices: AtomicU32::new(0),
+            panic_requested: AtomicBool::new(false),
+            dropped_retired_count: AtomicU32::new(0),
         }
     }
 }
@@ -170,7 +312,10 @@ impl SmoothedParam {
 
     #[inline]
     fn next_sample(&mut self) -> f32 {
-        self.current += self.coeff * (self.target - self.current);
+        self.current = flush_denormal(self.current + self.coeff * (self.target - self.current));
+        if (self.target - self.current).abs() < 1e-18 {
+            self.current = self.target;
+        }
         self.current
     }
 }
@@ -184,6 +329,7 @@ struct VoiceSlot {
     gain: SmoothedParam,
     header_interleaved: Option<Arc<[f32]>>,
     tail_consumer: Option<HeapCons<f32>>,
+    tail_finished: Option<Arc<AtomicBool>>,
     header_cursor: usize,
     total_frames_played: usize,
     loop_start_frame: Option<usize>,
@@ -191,6 +337,11 @@ struct VoiceSlot {
     fading_out: bool,
     fade_samples_remaining: usize,
     fade_start_gain: f32,
+    loop_xfade_rem: usize,
+    loop_xfade_prev_l: f32,
+    loop_xfade_prev_r: f32,
+    last_raw_l: f32,
+    last_raw_r: f32,
 }
 
 impl VoiceSlot {
@@ -204,6 +355,7 @@ impl VoiceSlot {
             gain: SmoothedParam::new(1.0, 5.0),
             header_interleaved: None,
             tail_consumer: None,
+            tail_finished: None,
             header_cursor: 0,
             total_frames_played: 0,
             loop_start_frame: None,
@@ -211,6 +363,11 @@ impl VoiceSlot {
             fading_out: false,
             fade_samples_remaining: 0,
             fade_start_gain: 1.0,
+            loop_xfade_rem: 0,
+            loop_xfade_prev_l: 0.0,
+            loop_xfade_prev_r: 0.0,
+            last_raw_l: 0.0,
+            last_raw_r: 0.0,
         }
     }
 
@@ -229,23 +386,23 @@ impl VoiceSlot {
             return None;
         }
 
-        let Some(header) = self.header_interleaved.as_ref() else {
-            self.active = false;
-            return None;
-        };
+        let header = self.header_interleaved.as_ref()?;
 
-        // Handle loop wrap when playing from RAM header (or bounded loop window).
+        // Handle explicit loop_end_frame wrap cleanly with a 5 ms crossfade.
         if self.mode == PlayMode::Loop {
             if let Some(end_frame) = self.loop_end_frame {
                 if self.total_frames_played >= end_frame && end_frame * 2 <= header.len() {
                     let start = self.loop_start_frame.unwrap_or(0).min(end_frame);
+                    self.loop_xfade_prev_l = self.last_raw_l;
+                    self.loop_xfade_prev_r = self.last_raw_r;
+                    self.loop_xfade_rem = DECLICK_FADE_SAMPLES;
                     self.header_cursor = start * 2;
                     self.total_frames_played = start;
                 }
             }
         }
 
-        let (l, r) = if self.header_cursor + 1 < header.len() {
+        let (mut l, mut r) = if self.header_cursor + 1 < header.len() {
             let l = header.get(self.header_cursor).copied().unwrap_or(0.0);
             let r = header.get(self.header_cursor + 1).copied().unwrap_or(0.0);
             self.header_cursor += 2;
@@ -257,40 +414,61 @@ impl VoiceSlot {
                 let r = tail.try_pop().unwrap_or(0.0);
                 self.total_frames_played += 1;
                 (l, r)
-            } else if self.mode == PlayMode::Loop {
-                let start = self.loop_start_frame.unwrap_or(0);
-                let start_idx = start.saturating_mul(2);
-                if start_idx + 1 < header.len() {
+            } else {
+                let eof = self
+                    .tail_finished
+                    .as_ref()
+                    .is_none_or(|f| f.load(Ordering::Acquire));
+                if !eof {
+                    // Brief disk-stream underrun: hold voice alive with silence instead of dropping it.
+                    self.last_raw_l = 0.0;
+                    self.last_raw_r = 0.0;
+                    return Some((0.0, 0.0));
+                } else if self.mode == PlayMode::Loop && header.len() >= 2 {
+                    let start = self.loop_start_frame.unwrap_or(0);
+                    let start_idx = if start * 2 + 1 < header.len() { start * 2 } else { 0 };
+                    let actual_start = start_idx / 2;
+                    let l = header.get(start_idx).copied().unwrap_or(0.0);
+                    let r = header.get(start_idx + 1).copied().unwrap_or(0.0);
+                    self.loop_xfade_prev_l = self.last_raw_l;
+                    self.loop_xfade_prev_r = self.last_raw_r;
+                    self.loop_xfade_rem = DECLICK_FADE_SAMPLES;
                     self.header_cursor = start_idx + 2;
-                    self.total_frames_played = start + 1;
-                    (
-                        header.get(start_idx).copied().unwrap_or(0.0),
-                        header.get(start_idx + 1).copied().unwrap_or(0.0),
-                    )
+                    self.total_frames_played = actual_start + 1;
+                    (l, r)
                 } else {
                     self.active = false;
                     return None;
                 }
-            } else {
-                self.active = false;
-                return None;
             }
         } else if self.mode == PlayMode::Loop && header.len() >= 2 {
             let start = self.loop_start_frame.unwrap_or(0);
-            let start_idx = if start * 2 + 1 < header.len() {
-                start * 2
-            } else {
-                0
-            };
+            let start_idx = if start * 2 + 1 < header.len() { start * 2 } else { 0 };
+            let actual_start = start_idx / 2;
             let l = header.get(start_idx).copied().unwrap_or(0.0);
             let r = header.get(start_idx + 1).copied().unwrap_or(0.0);
+            self.loop_xfade_prev_l = self.last_raw_l;
+            self.loop_xfade_prev_r = self.last_raw_r;
+            self.loop_xfade_rem = DECLICK_FADE_SAMPLES;
             self.header_cursor = start_idx + 2;
-            self.total_frames_played = start + 1;
+            self.total_frames_played = actual_start + 1;
             (l, r)
         } else {
             self.active = false;
             return None;
         };
+
+        self.last_raw_l = l;
+        self.last_raw_r = r;
+
+        if self.loop_xfade_rem > 0 {
+            let elapsed = DECLICK_FADE_SAMPLES - self.loop_xfade_rem;
+            let p = (elapsed as f32) / (DECLICK_FADE_SAMPLES as f32);
+            let old_w = 1.0 - p;
+            l = self.loop_xfade_prev_l * old_w + l * p;
+            r = self.loop_xfade_prev_r * old_w + r * p;
+            self.loop_xfade_rem -= 1;
+        }
 
         let g = self.gain.next_sample();
         let fade = if self.fading_out {
@@ -344,6 +522,9 @@ pub struct AudioMixer {
     chime_active: bool,
     chime_ascending: bool,
     chime_frame_idx: usize,
+    vmic_limiter: TruePeakLimiter,
+    mon_limiter: TruePeakLimiter,
+    ftz_configured: bool,
     mic_mono_in: [f32; MIC_CHUNK_FRAMES],
     mic_mono_out: [f32; MIC_CHUNK_FRAMES],
 }
@@ -359,7 +540,7 @@ impl AudioMixer {
         let sr = crate::INTERNAL_SAMPLE_RATE_HZ as f32;
         let cmd_rb = HeapRb::<MixerCommand>::new(256);
         let (cmd_tx, cmd_rx) = cmd_rb.split();
-        let ret_rb = HeapRb::<RetiredVoiceResources>::new(256);
+        let ret_rb = HeapRb::<RetiredVoiceResources>::new(RETIRED_QUEUE_CAPACITY);
         let (retired_tx, retired_rx) = ret_rb.split();
         let telemetry = Arc::new(MixerTelemetry::new());
 
@@ -392,6 +573,9 @@ impl AudioMixer {
             chime_active: false,
             chime_ascending: true,
             chime_frame_idx: 0,
+            vmic_limiter: TruePeakLimiter::new(),
+            mon_limiter: TruePeakLimiter::new(),
+            ftz_configured: false,
             mic_mono_in: [0.0; MIC_CHUNK_FRAMES],
             mic_mono_out: [0.0; MIC_CHUNK_FRAMES],
         };
@@ -462,26 +646,59 @@ impl AudioMixer {
     #[inline]
     fn retire_slot(&mut self, idx: usize) {
         if let Some(slot) = self.voices.get_mut(idx) {
-            if slot.header_interleaved.is_some() || slot.tail_consumer.is_some() {
+            if slot.header_interleaved.is_some()
+                || slot.tail_consumer.is_some()
+                || slot.tail_finished.is_some()
+            {
                 let res = RetiredVoiceResources {
                     header: slot.header_interleaved.take(),
                     tail_consumer: slot.tail_consumer.take(),
                 };
-                let _ = self.retired_tx.try_push(res);
+                if self.retired_tx.try_push(res).is_err() {
+                    self.telemetry
+                        .dropped_retired_count
+                        .fetch_add(1, Ordering::Relaxed);
+                }
             }
+            slot.tail_finished = None;
             slot.active = false;
             slot.fading_out = false;
             slot.fade_samples_remaining = 0;
+            slot.loop_xfade_rem = 0;
         }
     }
 
     fn allocate_voice_slot(&mut self, bus: PadBus) -> usize {
-        let (start, end) = match bus {
-            PadBus::Sfx => (0, MAX_SFX_VOICES),
-            PadBus::Ambience => (MAX_SFX_VOICES, MAX_TOTAL_VOICES),
+        let (start, end, max_non_fading) = match bus {
+            PadBus::Sfx => (0, SFX_SLOT_POOL, MAX_SFX_VOICES),
+            PadBus::Ambience => (SFX_SLOT_POOL, MAX_TOTAL_VOICES, MAX_AMBIENCE_VOICES),
         };
 
-        // 1. Prefer an inactive empty slot.
+        // Enforce per-bus active voice budget by starting a smooth 5 ms de-click fade
+        // on the oldest active non-fading voice BEFORE stealing any slot.
+        let mut non_fading_count = 0usize;
+        let mut oldest_non_fading_idx: Option<usize> = None;
+        let mut oldest_played = 0usize;
+        for idx in start..end {
+            if let Some(slot) = self.voices.get(idx) {
+                if slot.active && !slot.fading_out {
+                    non_fading_count += 1;
+                    if slot.total_frames_played >= oldest_played {
+                        oldest_played = slot.total_frames_played;
+                        oldest_non_fading_idx = Some(idx);
+                    }
+                }
+            }
+        }
+        if non_fading_count >= max_non_fading {
+            if let Some(victim_idx) = oldest_non_fading_idx {
+                if let Some(victim) = self.voices.get_mut(victim_idx) {
+                    victim.start_declick_fade();
+                }
+            }
+        }
+
+        // 1. Prefer an inactive empty slot (using fade headroom slots so stolen voices fade 5 ms cleanly).
         for idx in start..end {
             if let Some(slot) = self.voices.get(idx) {
                 if !slot.active {
@@ -491,29 +708,19 @@ impl AudioMixer {
             }
         }
 
-        // 2. Steal a slot currently fading out.
+        // 2. Fallback if all pool + headroom slots are mid-fade: pick the nearest-to-silent slot.
+        let mut best_idx = start;
+        let mut min_remaining = usize::MAX;
         for idx in start..end {
             if let Some(slot) = self.voices.get(idx) {
-                if slot.fading_out {
-                    self.retire_slot(idx);
-                    return idx;
+                if slot.fading_out && slot.fade_samples_remaining < min_remaining {
+                    min_remaining = slot.fade_samples_remaining;
+                    best_idx = idx;
                 }
             }
         }
-
-        // 3. Fallback: steal the oldest voice in that bus range.
-        let mut oldest_idx = start;
-        let mut max_played = 0usize;
-        for idx in start..end {
-            if let Some(slot) = self.voices.get(idx) {
-                if slot.total_frames_played >= max_played {
-                    max_played = slot.total_frames_played;
-                    oldest_idx = idx;
-                }
-            }
-        }
-        self.retire_slot(oldest_idx);
-        oldest_idx
+        self.retire_slot(best_idx);
+        best_idx
     }
 
     fn handle_trigger(&mut self, payload: TriggerVoicePayload) {
@@ -537,10 +744,18 @@ impl AudioMixer {
                     }
                 }
                 if turned_off {
-                    let _ = self.retired_tx.try_push(RetiredVoiceResources {
-                        header: Some(payload.header_interleaved),
-                        tail_consumer: payload.tail_consumer,
-                    });
+                    if self
+                        .retired_tx
+                        .try_push(RetiredVoiceResources {
+                            header: Some(payload.header_interleaved),
+                            tail_consumer: payload.tail_consumer,
+                        })
+                        .is_err()
+                    {
+                        self.telemetry
+                            .dropped_retired_count
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     return;
                 }
             }
@@ -554,6 +769,7 @@ impl AudioMixer {
             PlayMode::OneShot | PlayMode::Hold => {}
         }
 
+        let safe_gain_linear = sanitize_pad_gain_linear(payload.gain_linear);
         let slot_idx = self.allocate_voice_slot(payload.bus);
         if let Some(slot) = self.voices.get_mut(slot_idx) {
             slot.active = true;
@@ -561,9 +777,10 @@ impl AudioMixer {
             slot.choke_hash = payload.choke_hash;
             slot.bus = payload.bus;
             slot.mode = payload.mode;
-            slot.gain = SmoothedParam::new(payload.gain_linear, 5.0);
+            slot.gain = SmoothedParam::new(safe_gain_linear, 5.0);
             slot.header_interleaved = Some(payload.header_interleaved);
             slot.tail_consumer = payload.tail_consumer;
+            slot.tail_finished = payload.tail_finished;
             slot.header_cursor = 0;
             slot.total_frames_played = 0;
             slot.loop_start_frame = payload.loop_start_frame;
@@ -571,6 +788,19 @@ impl AudioMixer {
             slot.fading_out = false;
             slot.fade_samples_remaining = 0;
             slot.fade_start_gain = 1.0;
+            slot.loop_xfade_rem = 0;
+            slot.loop_xfade_prev_l = 0.0;
+            slot.loop_xfade_prev_r = 0.0;
+            slot.last_raw_l = 0.0;
+            slot.last_raw_r = 0.0;
+        }
+    }
+
+    fn trigger_panic_fade_all(&mut self) {
+        for slot in &mut self.voices {
+            if slot.active {
+                slot.start_declick_fade();
+            }
         }
     }
 
@@ -596,18 +826,15 @@ impl AudioMixer {
                     }
                 }
                 MixerCommand::PanicStopAll => {
-                    for slot in &mut self.voices {
-                        if slot.active {
-                            slot.start_declick_fade();
-                        }
-                    }
+                    self.trigger_panic_fade_all();
                 }
                 MixerCommand::SetBusGain {
                     bus,
                     gain_db,
                     muted,
                 } => {
-                    let lin = db_to_linear(gain_db);
+                    let clamped_db = sanitize_bus_gain_db(gain_db);
+                    let lin = db_to_linear(clamped_db);
                     let mute_lin = if muted { 0.0 } else { 1.0 };
                     match bus {
                         BusId::Mic => {
@@ -636,11 +863,15 @@ impl AudioMixer {
                     enabled,
                     attenuation_db,
                 } => {
+                    let clamped_duck = sanitize_ducking_db(attenuation_db);
                     self.auto_ducking_enabled = enabled;
-                    self.ducking_attenuation_linear = db_to_linear(attenuation_db);
+                    self.ducking_attenuation_linear = db_to_linear(clamped_duck);
                 }
                 MixerCommand::SetMonitorSelfMicMuted { muted } => {
                     self.monitor_self_mic_muted = muted;
+                }
+                MixerCommand::SetDenoiserEnabled { enabled } => {
+                    self.denoiser.set_enabled_smooth(enabled);
                 }
                 MixerCommand::PlayMonitorChime { ascending } => {
                     self.chime_active = true;
@@ -658,7 +889,18 @@ impl AudioMixer {
         virtual_mic_out: &mut [f32],
         local_monitor_out: &mut [f32],
     ) {
+        if !self.ftz_configured {
+            enable_ftz_daz();
+            self.ftz_configured = true;
+        }
+        let atomic_panic = self
+            .telemetry
+            .panic_requested
+            .swap(false, Ordering::AcqRel);
         self.drain_commands();
+        if atomic_panic {
+            self.trigger_panic_fade_all();
+        }
 
         let total_frames = (mic_in_interleaved.len() / 2)
             .min(virtual_mic_out.len() / 2)
@@ -708,7 +950,8 @@ impl AudioMixer {
                 } else {
                     self.speech_release_coeff
                 };
-                self.speech_envelope += env_coeff * (abs_mic - self.speech_envelope);
+                self.speech_envelope =
+                    flush_denormal(self.speech_envelope + env_coeff * (abs_mic - self.speech_envelope));
 
                 if self.speech_envelope > 0.015 {
                     self.speech_hold_samples = 4800; // 100 ms hang time
@@ -763,19 +1006,20 @@ impl AudioMixer {
                 let mon_g = self.monitor_gain.next_sample();
                 let mon_mute_g = self.monitor_mute_gain.next_sample();
 
-                amb_l = sanitize_sample(amb_l * amb_g * duck_g * amb_mute_g);
-                amb_r = sanitize_sample(amb_r * amb_g * duck_g * amb_mute_g);
+                amb_l = flush_denormal(sanitize_sample(amb_l * amb_g * duck_g * amb_mute_g));
+                amb_r = flush_denormal(sanitize_sample(amb_r * amb_g * duck_g * amb_mute_g));
 
-                sfx_l = sanitize_sample(sfx_l * sfx_g * sfx_mute_g);
-                sfx_r = sanitize_sample(sfx_r * sfx_g * sfx_mute_g);
+                sfx_l = flush_denormal(sanitize_sample(sfx_l * sfx_g * sfx_mute_g));
+                sfx_r = flush_denormal(sanitize_sample(sfx_r * sfx_g * sfx_mute_g));
 
                 amb_peak_l = amb_peak_l.max(amb_l.abs());
                 amb_peak_r = amb_peak_r.max(amb_r.abs());
                 sfx_peak_l = sfx_peak_l.max(sfx_l.abs());
                 sfx_peak_r = sfx_peak_r.max(sfx_r.abs());
 
-                let vmic_l = brickwall_limit(mic_s + amb_l + sfx_l);
-                let vmic_r = brickwall_limit(mic_s + amb_r + sfx_r);
+                let (vmic_l, vmic_r) = self
+                    .vmic_limiter
+                    .process_stereo_frame(mic_s + amb_l + sfx_l, mic_s + amb_r + sfx_r);
 
                 let chime_s = self.next_monitor_chime_sample();
                 let mon_mic = if self.monitor_self_mic_muted {
@@ -783,9 +1027,9 @@ impl AudioMixer {
                 } else {
                     mic_s
                 };
-                let (mon_l, mon_r) = (
-                    brickwall_limit((mon_mic + amb_l + sfx_l + chime_s) * mon_g * mon_mute_g),
-                    brickwall_limit((mon_mic + amb_r + sfx_r + chime_s) * mon_g * mon_mute_g),
+                let (mon_l, mon_r) = self.mon_limiter.process_stereo_frame(
+                    (mon_mic + amb_l + sfx_l + chime_s) * mon_g * mon_mute_g,
+                    (mon_mic + amb_r + sfx_r + chime_s) * mon_g * mon_mute_g,
                 );
 
                 mon_peak_l = mon_peak_l.max(mon_l.abs());
@@ -882,6 +1126,7 @@ mod tests {
                 gain_linear: 1.0,
                 header_interleaved: amb_header,
                 tail_consumer: None,
+                tail_finished: None,
                 loop_start_frame: None,
                 loop_end_frame: None,
             }))
@@ -932,6 +1177,7 @@ mod tests {
                 gain_linear: 1.0,
                 header_interleaved: Arc::clone(&loud_const),
                 tail_consumer: None,
+                tail_finished: None,
                 loop_start_frame: None,
                 loop_end_frame: None,
             }))
@@ -959,8 +1205,9 @@ mod tests {
             max_step <= 0.05,
             "PanicStopAll caused step discontinuity > 0.05: {max_step}"
         );
-        // After 240 samples, signal must hit zero.
-        let tail_abs_max = mon[DECLICK_FADE_SAMPLES * 2..]
+        // After 240-sample fade + limiter lookahead, signal must hit zero.
+        let zero_start = (DECLICK_FADE_SAMPLES + LIMITER_LOOKAHEAD_FRAMES) * 2;
+        let tail_abs_max = mon[zero_start..]
             .iter()
             .map(|s| s.abs())
             .fold(0.0_f32, f32::max);
@@ -979,6 +1226,7 @@ mod tests {
                 gain_linear: 1.0,
                 header_interleaved: loud_const,
                 tail_consumer: None,
+                tail_finished: None,
                 loop_start_frame: None,
                 loop_end_frame: None,
             }))
@@ -995,6 +1243,7 @@ mod tests {
                 gain_linear: 1.0,
                 header_interleaved: silent_header,
                 tail_consumer: None,
+                tail_finished: None,
                 loop_start_frame: None,
                 loop_end_frame: None,
             }))
@@ -1049,6 +1298,7 @@ mod tests {
                 gain_linear: 1.0,
                 header_interleaved: Arc::clone(&const_hdr),
                 tail_consumer: None,
+                tail_finished: None,
                 loop_start_frame: None,
                 loop_end_frame: None,
             }))
@@ -1084,6 +1334,7 @@ mod tests {
                     gain_linear: 1.0,
                     header_interleaved: Arc::clone(&small_hdr),
                     tail_consumer: None,
+                    tail_finished: None,
                     loop_start_frame: None,
                     loop_end_frame: None,
                 }))
@@ -1093,6 +1344,206 @@ mod tests {
         assert_eq!(ctrl.telemetry.active_voices.load(Ordering::Acquire), 16);
         let max_out = vmic.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
         assert!(max_out <= BRICKWALL_CEILING_LINEAR + 1e-4);
+    }
+
+    #[test]
+    fn voice_stealing_declicks_victim_instead_of_hard_cut() {
+        let (mut mixer, mut ctrl) = AudioMixer::new_pair();
+        mixer.set_denoiser_enabled(false);
+
+        let loud_hdr: Arc<[f32]> = Arc::from(vec![0.04_f32; 48_000 * 2]);
+        for i in 0..MAX_SFX_VOICES {
+            ctrl.cmd_tx
+                .try_push(MixerCommand::TriggerVoice(TriggerVoicePayload {
+                    pad_hash: 2000 + i as u64,
+                    choke_hash: None,
+                    bus: PadBus::Sfx,
+                    mode: PlayMode::OneShot,
+                    gain_linear: 1.0,
+                    header_interleaved: Arc::clone(&loud_hdr),
+                    tail_consumer: None,
+                    tail_finished: None,
+                    loop_start_frame: None,
+                    loop_end_frame: None,
+                }))
+                .ok();
+        }
+        let frames = 480;
+        let mic = vec![0.0_f32; frames * 2];
+        let mut vmic = vec![0.0_f32; frames * 2];
+        let mut mon = vec![0.0_f32; frames * 2];
+        mixer.process_block(&mic, &mut vmic, &mut mon);
+
+        // Steal with a silent 17th voice: the 16th/oldest voice must decay smoothly (no step jump).
+        let silent_hdr: Arc<[f32]> = Arc::from(vec![0.0_f32; 48_000 * 2]);
+        ctrl.cmd_tx
+            .try_push(MixerCommand::TriggerVoice(TriggerVoicePayload {
+                pad_hash: 9999,
+                choke_hash: None,
+                bus: PadBus::Sfx,
+                mode: PlayMode::OneShot,
+                gain_linear: 1.0,
+                header_interleaved: silent_hdr,
+                tail_consumer: None,
+                tail_finished: None,
+                loop_start_frame: None,
+                loop_end_frame: None,
+            }))
+            .ok();
+        let prev_last = mon[frames * 2 - 2];
+        mixer.process_block(&mic, &mut vmic, &mut mon);
+        let first_step = (mon[0] - prev_last).abs();
+        let block_max_step = (1..frames)
+            .map(|f| (mon[f * 2] - mon[(f - 1) * 2]).abs())
+            .fold(first_step, f32::max);
+        assert!(
+            block_max_step < 0.015,
+            "voice stealing clicked instead of smooth 5 ms de-click: max_step={block_max_step}"
+        );
+    }
+
+    #[test]
+    fn streamed_voice_survives_brief_underrun_and_loop_wrap_crossfades() {
+        let (mut mixer, mut ctrl) = AudioMixer::new_pair();
+        mixer.set_denoiser_enabled(false);
+
+        let (mut tail_prod, tail_cons) = HeapRb::<f32>::new(2048).split();
+        let tail_finished = Arc::new(AtomicBool::new(false));
+        let hdr: Arc<[f32]> = Arc::from(vec![0.4_f32; 120 * 2]);
+
+        ctrl.cmd_tx
+            .try_push(MixerCommand::TriggerVoice(TriggerVoicePayload {
+                pad_hash: hash_id("stream-1"),
+                choke_hash: None,
+                bus: PadBus::Sfx,
+                mode: PlayMode::OneShot,
+                gain_linear: 1.0,
+                header_interleaved: hdr,
+                tail_consumer: Some(tail_cons),
+                tail_finished: Some(Arc::clone(&tail_finished)),
+                loop_start_frame: None,
+                loop_end_frame: None,
+            }))
+            .ok();
+
+        let frames = 240;
+        let mic = vec![0.0_f32; frames * 2];
+        let mut vmic = vec![0.0_f32; frames * 2];
+        let mut mon = vec![0.0_f32; frames * 2];
+
+        // Header ends after 120 frames while tail is momentarily empty -> voice stays alive.
+        mixer.process_block(&mic, &mut vmic, &mut mon);
+        assert_eq!(ctrl.telemetry.active_voices.load(Ordering::Acquire), 1);
+
+        // Disk reader catches up and finishes.
+        let tail_data = vec![0.3_f32; 200 * 2];
+        tail_prod.push_slice(&tail_data);
+        tail_finished.store(true, Ordering::Release);
+
+        mixer.process_block(&mic, &mut vmic, &mut mon);
+        assert!(rms(&mon) > 0.1, "streamed tail did not resume after underrun");
+
+        mixer.process_block(&mic, &mut vmic, &mut mon);
+        assert_eq!(ctrl.telemetry.active_voices.load(Ordering::Acquire), 0);
+
+        // Test seamless loop wrap crossfade across boundary from +0.6 to -0.6.
+        let mut jump_hdr = Vec::with_capacity(480 * 2);
+        for i in 0..480 {
+            let v = if i < 240 { 0.6_f32 } else { -0.6_f32 };
+            jump_hdr.push(v);
+            jump_hdr.push(v);
+        }
+        ctrl.cmd_tx
+            .try_push(MixerCommand::TriggerVoice(TriggerVoicePayload {
+                pad_hash: hash_id("loop-xfade"),
+                choke_hash: None,
+                bus: PadBus::Ambience,
+                mode: PlayMode::Loop,
+                gain_linear: 1.0,
+                header_interleaved: Arc::from(jump_hdr),
+                tail_consumer: None,
+                tail_finished: None,
+                loop_start_frame: Some(0),
+                loop_end_frame: Some(480),
+            }))
+            .ok();
+        let loop_mic = vec![0.0_f32; 960 * 2];
+        let mut loop_vmic = vec![0.0_f32; 960 * 2];
+        let mut loop_mon = vec![0.0_f32; 960 * 2];
+        mixer.process_block(&loop_mic, &mut loop_vmic, &mut loop_mon);
+        // Around wrap frame 480 + limiter lookahead, transition between -0.6 and +0.6 must crossfade smoothly.
+        let wrap_center = (480 + LIMITER_LOOKAHEAD_FRAMES) * 2;
+        let max_wrap_step = (wrap_center - 8..wrap_center + 40)
+            .step_by(2)
+            .map(|idx| (loop_mon[idx + 2] - loop_mon[idx]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_wrap_step < 0.15,
+            "loop wrap caused hard jump step={max_wrap_step}"
+        );
+    }
+
+    #[test]
+    fn atomic_panic_stops_voices_even_when_command_ring_is_full_and_gains_are_clamped() {
+        let (mut mixer, mut ctrl) = AudioMixer::new_pair();
+        mixer.set_denoiser_enabled(false);
+
+        let loud_hdr: Arc<[f32]> = Arc::from(vec![0.5_f32; 48_000 * 2]);
+        assert_eq!(sanitize_bus_gain_db(60.0), MAX_BUS_GAIN_DB);
+        assert_eq!(sanitize_bus_gain_db(f32::NAN), MIN_BUS_GAIN_DB);
+        assert_eq!(sanitize_ducking_db(18.0), 0.0);
+        assert_eq!(sanitize_ducking_db(f32::INFINITY), DEFAULT_DUCKING_DB);
+
+        // Trigger initial voice and positive-gain attack command.
+        ctrl.cmd_tx
+            .try_push(MixerCommand::SetBusGain {
+                bus: BusId::Sfx,
+                gain_db: 60.0,
+                muted: false,
+            })
+            .ok();
+        ctrl.cmd_tx
+            .try_push(MixerCommand::TriggerVoice(TriggerVoicePayload {
+                pad_hash: hash_id("full-ring"),
+                choke_hash: None,
+                bus: PadBus::Sfx,
+                mode: PlayMode::OneShot,
+                gain_linear: 100.0,
+                header_interleaved: Arc::clone(&loud_hdr),
+                tail_consumer: None,
+                tail_finished: None,
+                loop_start_frame: None,
+                loop_end_frame: None,
+            }))
+            .ok();
+
+        let frames = 480;
+        let mic = vec![0.0_f32; frames * 2];
+        let mut vmic = vec![0.0_f32; frames * 2];
+        let mut mon = vec![0.0_f32; frames * 2];
+        mixer.process_block(&mic, &mut vmic, &mut mon);
+        assert!(
+            vmic.iter().all(|s| s.is_finite() && s.abs() <= BRICKWALL_CEILING_LINEAR + 1e-4),
+            "clamped +60 dB gain still exceeded -1.0 dBTP ceiling"
+        );
+
+        // Fill command ringbuffer completely to 256 items so PanicStopAll cannot fit in cmd_tx.
+        let mut pushed = 0usize;
+        while ctrl.cmd_tx.try_push(MixerCommand::SetDenoiserEnabled { enabled: false }).is_ok() {
+            pushed += 1;
+        }
+        assert!(pushed >= 200);
+        assert!(ctrl.cmd_tx.try_push(MixerCommand::PanicStopAll).is_err());
+
+        // Atomic panic flag guarantees Panic Stop still succeeds immediately.
+        ctrl.telemetry.panic_requested.store(true, Ordering::Release);
+        mixer.process_block(&mic, &mut vmic, &mut mon);
+        let zero_start = (DECLICK_FADE_SAMPLES + LIMITER_LOOKAHEAD_FRAMES) * 2;
+        let tail_max = mon[zero_start..].iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert!(
+            tail_max < 1e-5,
+            "atomic panic did not fade out active voice when cmd_tx was full: tail_max={tail_max}"
+        );
     }
 
     #[test]

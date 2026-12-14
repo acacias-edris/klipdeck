@@ -193,6 +193,7 @@ fn watchdog_fallback_transitions_and_dummy_clock_keep_mixer_alive() {
             gain_linear: 1.0,
             header_interleaved: Arc::clone(&clip),
             tail_consumer: None,
+            tail_finished: None,
             loop_start_frame: None,
             loop_end_frame: None,
         }))

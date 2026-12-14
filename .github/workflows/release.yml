@@ -111,17 +111,17 @@ jobs:
           }
 
       - name: Build & Upload Tauri Bundles
-      uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        NO_STRIP: "true"
-      with:
-        tagName: v__VERSION__
-        releaseName: KlipDeck v__VERSION__
-        releaseBody: >-
-          Draft release for KlipDeck v__VERSION__.
-          Linux builds target Ubuntu 24.04+ glibc (.deb and .AppImage, PipeWire native).
-          Windows builds include NSIS .exe and .msi installers (WASAPI + VB-Cable).
-        releaseDraft: true
-        prerelease: false
-        args: ${{ runner.os == 'Windows' && steps.win_sign.outputs.tauri_args || '--ci' }}
+        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NO_STRIP: "true"
+        with:
+          tagName: v__VERSION__
+          releaseName: KlipDeck v__VERSION__
+          releaseBody: >-
+            Draft release for KlipDeck v__VERSION__.
+            Linux builds target Ubuntu 24.04+ glibc (.deb and .AppImage, PipeWire native).
+            Windows builds include NSIS .exe and .msi installers (WASAPI + VB-Cable).
+          releaseDraft: true
+          prerelease: false
+          args: ${{ runner.os == 'Windows' && steps.win_sign.outputs.tauri_args || '--ci' }}

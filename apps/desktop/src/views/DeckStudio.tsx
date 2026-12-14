@@ -27,31 +27,45 @@ import {
   exportKlipdeckPack,
   formatIpcError,
   getAudioHealth,
+  getAutoProfileRules,
   getInitialState,
+  getPttConfig,
   getRnnoiseEnabled,
   importAudioBytes,
   importAudioFile,
   importKlipdeckPack,
   importKlipdeckPackBytes,
   isTauriRuntime,
+  listenAutoProfileSwitch,
   listenImportProgress,
   listenKlipdeckEvents,
   listenNativeFileDrop,
   panicStopAll,
   releasePad,
+  runAudioHealthCheck,
   saveBoard,
   saveProfile,
   setActiveBoard,
   setAutoDucking,
+  setAutoProfileRules,
   setBusGain,
+  setPttConfig,
   setRnnoiseEnabled,
   triggerPad,
 } from '../api/tauriClient';
 import { ClipperModal } from '../components/ClipperModal';
 import { QrPairingModal } from '../components/QrPairingModal';
 import { QuickSearchPalette } from '../components/QuickSearchPalette';
+import { RenamePadModal } from '../components/RenamePadModal';
 import { StudioMixer, type VuLevelsEvent } from '../components/StudioMixer';
-import type { ImportProgressEvent, PreviewMode } from '../types/ipc';
+import type {
+  AudioHealthReport,
+  AutoProfileRule,
+  ImportProgressEvent,
+  PreviewMode,
+  PttConfig,
+} from '../types/ipc';
+import { SetupWizard } from './SetupWizard';
 import styles from './DeckStudio.module.css';
 
 export interface DeckStudioProps {
@@ -73,6 +87,35 @@ interface NoticeBanner {
 }
 
 const SUPPORTED_AUDIO_EXTENSIONS = ['.mp3', '.wav', '.ogg', '.flac', '.opus', '.m4a'];
+
+const PTT_KEY_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: 'V', label: 'V' },
+  { value: 'F13', label: 'F13' },
+  { value: 'F14', label: 'F14' },
+  { value: 'F15', label: 'F15' },
+  { value: 'Mouse4', label: 'Mouse 4 (Side)' },
+  { value: 'Mouse5', label: 'Mouse 5 (Side)' },
+  { value: 'CapsLock', label: 'Caps Lock' },
+  { value: 'ScrollLock', label: 'Scroll Lock' },
+  { value: 'Pause', label: 'Pause' },
+  { value: 'Grave', label: '` (Grave)' },
+  { value: 'Space', label: 'Space' },
+  { value: 'Tab', label: 'Tab' },
+  { value: 'LCtrl', label: 'Left Ctrl' },
+  { value: 'LAlt', label: 'Left Alt' },
+];
+
+const DEFAULT_ANTI_CHEAT_ADVISORY =
+  'Opt-in Auto Push-to-Talk uses standard OS input APIs (Win32 SendInput on Windows; xdotool on Linux X11) and never hooks game processes or injects DLLs. Strict kernel anti-cheat systems including Riot Vanguard, Faceit, EAC, and BattlEye may block or flag synthetic OS key events, and Windows UIPI blocks synthetic input in elevated games. Keep Auto-PTT disabled for protected titles and use the QR Phone PWA or hardware triggers instead.';
+
+const DEFAULT_PTT_CONFIG: PttConfig = {
+  enabled: false,
+  enabled_profile_ids: [],
+  ptt_key: null,
+  release_tail_ms: 100,
+  anti_cheat_advisory: DEFAULT_ANTI_CHEAT_ADVISORY,
+  acknowledged_advisory: false,
+};
 
 function hasSupportedAudioExtension(name: string): boolean {
   const lower = name.toLowerCase();
@@ -137,6 +180,16 @@ export function DeckStudio({ previewMode = null }: DeckStudioProps) {
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [isQrOpen, setIsQrOpen] = useState(false);
   const [isClipperOpen, setIsClipperOpen] = useState(false);
+  const [isSetupOpen, setIsSetupOpen] = useState(false);
+  const [renamingPad, setRenamingPad] = useState<SoundPad | null>(null);
+
+  const [healthReport, setHealthReport] = useState<AudioHealthReport | null>(null);
+  const [isHealthRunning, setIsHealthRunning] = useState(false);
+  const [healthError, setHealthError] = useState<string | null>(null);
+
+  const [pttConfig, setPttConfigState] = useState<PttConfig>(DEFAULT_PTT_CONFIG);
+  const [autoProfileRules, setAutoProfileRulesState] = useState<AutoProfileRule[]>([]);
+  const [isAutoRulesOpen, setIsAutoRulesOpen] = useState(false);
 
   const [creatingKind, setCreatingKind] = useState<'profile' | 'board' | null>(null);
   const [createName, setCreateName] = useState('');
@@ -256,14 +309,18 @@ export function DeckStudio({ previewMode = null }: DeckStudioProps) {
     setViewState('loading');
     setFatalErrorMsg(null);
     try {
-      const [sync, health, rnnoise] = await Promise.all([
+      const [sync, health, rnnoise, ptt, rules] = await Promise.all([
         getInitialState(),
         getAudioHealth(),
         getRnnoiseEnabled().catch(() => true),
+        getPttConfig().catch(() => DEFAULT_PTT_CONFIG),
+        getAutoProfileRules().catch(() => [] as AutoProfileRule[]),
       ]);
       applyStateSync(sync);
       setAudioHealth(health);
       setRnnoiseEnabledState(rnnoise);
+      setPttConfigState(ptt);
+      setAutoProfileRulesState(rules);
     } catch (err) {
       setFatalErrorMsg(formatIpcError(err));
       setViewState('error');
@@ -496,13 +553,32 @@ export function DeckStudio({ previewMode = null }: DeckStudioProps) {
       else unlisteners.push(unlisten);
     });
 
+    void listenAutoProfileSwitch((switchEvt) => {
+      if (disposed) return;
+      const matchedProfile = profilesRef.current.find(
+        (profile) => profile.id === switchEvt.target_profile_id,
+      );
+      if (matchedProfile) {
+        setActiveProfileId(matchedProfile.id);
+        const nextBoard = matchedProfile.boards[0]?.id;
+        if (nextBoard) setActiveBoardId(nextBoard);
+        showNotice(
+          'info',
+          `Auto-Profile matched ${switchEvt.app_name} → switched to “${matchedProfile.name}”.`,
+        );
+      }
+    }).then((unlisten) => {
+      if (disposed) unlisten();
+      else unlisteners.push(unlisten);
+    });
+
     return () => {
       disposed = true;
       for (const unlisten of unlisteners) {
         unlisten();
       }
     };
-  }, [applyPadProgress, applyStateSync, handleImportFilesOrPaths, loadLiveState, previewMode]);
+  }, [applyPadProgress, applyStateSync, handleImportFilesOrPaths, loadLiveState, previewMode, showNotice]);
 
   useEffect(() => {
     return () => {
@@ -548,6 +624,8 @@ export function DeckStudio({ previewMode = null }: DeckStudioProps) {
     previousFocusRef.current = document.activeElement as HTMLElement | null;
     setIsQrOpen(false);
     setIsClipperOpen(false);
+    setIsSetupOpen(false);
+    setRenamingPad(null);
     setIsSearchOpen(true);
   }, []);
 
@@ -560,6 +638,8 @@ export function DeckStudio({ previewMode = null }: DeckStudioProps) {
     previousFocusRef.current = document.activeElement as HTMLElement | null;
     setIsSearchOpen(false);
     setIsClipperOpen(false);
+    setIsSetupOpen(false);
+    setRenamingPad(null);
     setIsQrOpen(true);
   }, []);
 
@@ -572,6 +652,8 @@ export function DeckStudio({ previewMode = null }: DeckStudioProps) {
     previousFocusRef.current = document.activeElement as HTMLElement | null;
     setIsSearchOpen(false);
     setIsQrOpen(false);
+    setIsSetupOpen(false);
+    setRenamingPad(null);
     setIsClipperOpen(true);
   }, []);
 
@@ -579,6 +661,238 @@ export function DeckStudio({ previewMode = null }: DeckStudioProps) {
     setIsClipperOpen(false);
     restoreFocus();
   }, [restoreFocus]);
+
+  const openSetupWizard = useCallback(() => {
+    previousFocusRef.current = document.activeElement as HTMLElement | null;
+    setIsSearchOpen(false);
+    setIsQrOpen(false);
+    setIsClipperOpen(false);
+    setRenamingPad(null);
+    setIsSetupOpen(true);
+  }, []);
+
+  const closeSetupWizard = useCallback(() => {
+    setIsSetupOpen(false);
+    restoreFocus();
+  }, [restoreFocus]);
+
+  const openRenameModal = useCallback((pad: SoundPad) => {
+    previousFocusRef.current = document.activeElement as HTMLElement | null;
+    setIsSearchOpen(false);
+    setIsQrOpen(false);
+    setIsClipperOpen(false);
+    setIsSetupOpen(false);
+    setRenamingPad(pad);
+  }, []);
+
+  const closeRenameModal = useCallback(() => {
+    setRenamingPad(null);
+    restoreFocus();
+  }, [restoreFocus]);
+
+  const handlePadRenamed = useCallback(
+    (updatedPad: SoundPad) => {
+      setProfiles((prev) =>
+        prev.map((profile) => ({
+          ...profile,
+          boards: profile.boards.map((board) =>
+            board.id === updatedPad.board_id
+              ? {
+                  ...board,
+                  pads: board.pads.map((p) => (p.id === updatedPad.id ? updatedPad : p)),
+                }
+              : board,
+          ),
+        })),
+      );
+      showNotice('success', `Renamed clip to “${updatedPad.title}”.`);
+    },
+    [showNotice],
+  );
+
+  const handleRunAudioHealthCheck = useCallback(async () => {
+    if (previewMode) {
+      setIsHealthRunning(true);
+      setHealthError(null);
+      if (previewMode === 'error') {
+        setHealthReport(null);
+        setHealthError('Preview: Audio backend stalled (>500 ms) on dummy clock.');
+        setIsHealthRunning(false);
+        return;
+      }
+      setHealthReport({
+        overall_status: 'healthy',
+        virtual_mic_detected: true,
+        virtual_mic_name: 'KlipDeck Virtual Mic',
+        virtual_mic_details: 'Detected PipeWire virtual mic \'KlipDeck Virtual Mic\' (48000 Hz, 2 ch).',
+        watchdog_state: 'Active',
+        silent_zero_mic_detected: false,
+        bluetooth_hfp_detected: false,
+        bluetooth_hfp_details: null,
+        exclusive_mode_risk: false,
+        exclusive_mode_details: null,
+        diagnostic_tone_played: true,
+        loopback_verified: true,
+        sample_rate_hz: 48000,
+        discord_checklist: [
+          {
+            id: 'discord-input-device',
+            title: 'Set Discord Input Device',
+            recommended_setting: 'Select "KlipDeck Virtual Mic" under Discord Voice & Video -> Input Device',
+            why: 'Routes your denoised voice, soundboard pads, and ambience loops into Discord.',
+            completed: false,
+          },
+          {
+            id: 'discord-krisp-off',
+            title: 'Disable Discord Krisp Noise Suppression',
+            recommended_setting: 'Set Noise Suppression to None (Off)',
+            why: 'KlipDeck already denoises your microphone with RNNoise before mixing.',
+            completed: false,
+          },
+          {
+            id: 'discord-echo-cancellation-off',
+            title: 'Disable Discord Echo Cancellation',
+            recommended_setting: 'Turn Echo Cancellation OFF',
+            why: 'Prevents Discord from ducking or phase-distorting soundboard SFX.',
+            completed: false,
+          },
+          {
+            id: 'discord-agc-off',
+            title: 'Disable Discord Automatic Gain Control',
+            recommended_setting: 'Turn Automatic Gain Control (AGC) OFF',
+            why: 'KlipDeck normalizes every pad to -14.0 LUFS with a -1.0 dBTP brickwall limiter.',
+            completed: false,
+          },
+        ],
+        remediation_steps: [],
+      });
+      setIsHealthRunning(false);
+      return;
+    }
+
+    setIsHealthRunning(true);
+    setHealthError(null);
+    try {
+      const report = await runAudioHealthCheck(true);
+      setHealthReport(report);
+      setAudioHealth((prev) => ({
+        type: 'AudioHealthStatus',
+        silent_zero_mic_detected: report.silent_zero_mic_detected,
+        watchdog_state: report.watchdog_state,
+        sample_rate_hz: report.sample_rate_hz,
+        input_device_name: prev?.input_device_name,
+        output_device_name: prev?.output_device_name,
+        virtual_mic_name: report.virtual_mic_name ?? prev?.virtual_mic_name,
+        error_message: report.overall_status === 'error' ? report.remediation_steps[0] : undefined,
+      }));
+    } catch (err) {
+      setHealthError(formatIpcError(err));
+    } finally {
+      setIsHealthRunning(false);
+    }
+  }, [previewMode]);
+
+  const handleToggleChecklistItem = useCallback((itemId: string) => {
+    setHealthReport((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        discord_checklist: prev.discord_checklist.map((item) =>
+          item.id === itemId ? { ...item, completed: !item.completed } : item,
+        ),
+      };
+    });
+  }, []);
+
+  const isProfilePttEnabled = Boolean(
+    activeProfile &&
+      pttConfig.enabled &&
+      pttConfig.enabled_profile_ids.includes(activeProfile.id),
+  );
+
+  const persistPttConfig = useCallback(
+    async (nextConfig: PttConfig, previousConfig: PttConfig) => {
+      setPttConfigState(nextConfig);
+      if (previewMode || !isTauriRuntime()) return;
+      try {
+        const saved = await setPttConfig(nextConfig);
+        setPttConfigState(saved);
+      } catch (err) {
+        setPttConfigState(previousConfig);
+        showNotice('error', formatIpcError(err));
+      }
+    },
+    [previewMode, showNotice],
+  );
+
+  const handleToggleProfilePtt = useCallback(() => {
+    if (!activeProfile) return;
+    const prev = pttConfig;
+    const currentlyOn = prev.enabled && prev.enabled_profile_ids.includes(activeProfile.id);
+    const nextIds = currentlyOn
+      ? prev.enabled_profile_ids.filter((id) => id !== activeProfile.id)
+      : prev.enabled_profile_ids.includes(activeProfile.id)
+        ? prev.enabled_profile_ids
+        : [...prev.enabled_profile_ids, activeProfile.id];
+    const nextConfig: PttConfig = {
+      ...prev,
+      enabled: nextIds.length > 0,
+      enabled_profile_ids: nextIds,
+      ptt_key: currentlyOn ? prev.ptt_key : prev.ptt_key ?? 'V',
+      acknowledged_advisory: currentlyOn ? prev.acknowledged_advisory : true,
+    };
+    void persistPttConfig(nextConfig, prev);
+  }, [activeProfile, persistPttConfig, pttConfig]);
+
+  const handleChangePttKey = useCallback(
+    (nextKey: string) => {
+      const prev = pttConfig;
+      const trimmed = nextKey.trim();
+      const nextConfig: PttConfig = {
+        ...prev,
+        ptt_key: trimmed.length > 0 ? trimmed : null,
+      };
+      void persistPttConfig(nextConfig, prev);
+    },
+    [persistPttConfig, pttConfig],
+  );
+
+  const persistAutoProfileRules = useCallback(
+    async (nextRules: AutoProfileRule[], prevRules: AutoProfileRule[]) => {
+      setAutoProfileRulesState(nextRules);
+      if (previewMode || !isTauriRuntime()) return;
+      try {
+        const saved = await setAutoProfileRules(nextRules);
+        setAutoProfileRulesState(saved);
+      } catch (err) {
+        setAutoProfileRulesState(prevRules);
+        showNotice('error', formatIpcError(err));
+      }
+    },
+    [previewMode, showNotice],
+  );
+
+  const handleToggleAutoRule = useCallback(
+    (ruleId: string) => {
+      const prev = autoProfileRules;
+      const next = prev.map((rule) =>
+        rule.id === ruleId ? { ...rule, enabled: !rule.enabled } : rule,
+      );
+      void persistAutoProfileRules(next, prev);
+    },
+    [autoProfileRules, persistAutoProfileRules],
+  );
+
+  const handleChangeRuleTargetProfile = useCallback(
+    (ruleId: string, targetProfileId: string) => {
+      const prev = autoProfileRules;
+      const next = prev.map((rule) =>
+        rule.id === ruleId ? { ...rule, target_profile_id: targetProfileId } : rule,
+      );
+      void persistAutoProfileRules(next, prev);
+    },
+    [autoProfileRules, persistAutoProfileRules],
+  );
 
   const handleClipSaved = useCallback(
     (savedPad: SoundPad) => {
@@ -963,6 +1277,12 @@ export function DeckStudio({ previewMode = null }: DeckStudioProps) {
         } else if (isClipperOpen) {
           event.preventDefault();
           closeClipperModal();
+        } else if (isSetupOpen) {
+          event.preventDefault();
+          closeSetupWizard();
+        } else if (renamingPad !== null) {
+          event.preventDefault();
+          closeRenameModal();
         } else if (creatingKind !== null) {
           event.preventDefault();
           setCreatingKind(null);
@@ -974,13 +1294,17 @@ export function DeckStudio({ previewMode = null }: DeckStudioProps) {
   }, [
     closeClipperModal,
     closeQrModal,
+    closeRenameModal,
     closeSearchModal,
+    closeSetupWizard,
     creatingKind,
     handlePanicStop,
     isClipperOpen,
     isQrOpen,
     isSearchOpen,
+    isSetupOpen,
     openSearchModal,
+    renamingPad,
   ]);
 
   useEffect(() => {
@@ -1029,6 +1353,10 @@ export function DeckStudio({ previewMode = null }: DeckStudioProps) {
       : `Audio Ready • RNNoise ${rnnoiseEnabled ? 'ON' : 'OFF'} • 48 kHz Stereo`;
 
   const importTasks = Object.values(importProgressMap);
+  const enabledRulesCount = autoProfileRules.filter((rule) => rule.enabled).length;
+  const activePttKey = pttConfig.ptt_key ?? '';
+  const hasCustomPttKey =
+    activePttKey.length > 0 && !PTT_KEY_OPTIONS.some((option) => option.value === activePttKey);
 
   return (
     <div
@@ -1132,6 +1460,7 @@ export function DeckStudio({ previewMode = null }: DeckStudioProps) {
                   .then((h) => setAudioHealth(h))
                   .catch((err) => showNotice('error', formatIpcError(err)));
               }
+              openSetupWizard();
             }}
           >
             <span
@@ -1145,6 +1474,10 @@ export function DeckStudio({ previewMode = null }: DeckStudioProps) {
               aria-hidden="true"
             />
             <span>{healthLabel}</span>
+          </button>
+
+          <button type="button" className={styles.setupButton} onClick={openSetupWizard}>
+            Setup / Audio Health
           </button>
 
           <button type="button" className={styles.qrButton} onClick={openQrModal}>
@@ -1329,6 +1662,158 @@ export function DeckStudio({ previewMode = null }: DeckStudioProps) {
             </div>
           </div>
 
+          <div className={styles.automationStrip} aria-label="Profile Auto-PTT and Auto-Profile controls">
+            <div className={styles.automationControls}>
+              <button
+                type="button"
+                className={`${styles.pttToggleBtn} ${
+                  isProfilePttEnabled ? styles.pttToggleBtnActive : ''
+                }`}
+                aria-pressed={isProfilePttEnabled}
+                disabled={!activeProfile}
+                onClick={handleToggleProfilePtt}
+              >
+                <span className={styles.pttIndicator} aria-hidden="true" />
+                <span>
+                  Opt-In Auto-PTT: {isProfilePttEnabled ? 'ON' : 'OFF'}
+                </span>
+              </button>
+
+              <label className={styles.pttKeyField} htmlFor="ptt-key-select">
+                <span className={styles.pttFieldLabel}>PTT Key</span>
+                <select
+                  id="ptt-key-select"
+                  className={styles.pttSelect}
+                  value={activePttKey}
+                  onChange={(e) => handleChangePttKey(e.target.value)}
+                >
+                  <option value="">Unbound (Select Key)</option>
+                  {hasCustomPttKey ? (
+                    <option value={activePttKey}>{activePttKey}</option>
+                  ) : null}
+                  {PTT_KEY_OPTIONS.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <span className={styles.pttTailMeta}>
+                Tail <span className={styles.monoNum}>{pttConfig.release_tail_ms} ms</span>
+              </span>
+            </div>
+
+            <button
+              type="button"
+              className={`${styles.ioBtn} ${isAutoRulesOpen ? styles.filterTabActive : ''}`}
+              aria-expanded={isAutoRulesOpen}
+              aria-controls="auto-profile-rules-panel"
+              onClick={() => setIsAutoRulesOpen((prev) => !prev)}
+            >
+              Auto-Profile Rules ({enabledRulesCount}/{autoProfileRules.length})
+            </button>
+          </div>
+
+          {isProfilePttEnabled ? (
+            <div className={styles.antiCheatBanner} role="alert">
+              <div className={styles.antiCheatHeader}>
+                <strong className={styles.antiCheatTitle}>
+                  Anti-Cheat Warning — Opt-In Auto-PTT Active for “
+                  {activeProfile?.name ?? 'Profile'}”
+                </strong>
+                <button
+                  type="button"
+                  className={styles.antiCheatDisableBtn}
+                  onClick={handleToggleProfilePtt}
+                >
+                  Disable Auto-PTT
+                </button>
+              </div>
+              <p className={styles.antiCheatCopy}>
+                KlipDeck uses only standard OS input APIs (<code>SendInput</code> /{' '}
+                <code>xdotool</code>) and never hooks game processes or injects DLLs. However,
+                strict kernel anti-cheat titles including{' '}
+                <strong>Riot Vanguard, Faceit, EAC, and BattlEye</strong> may block or flag
+                synthetic OS key events (and Windows UIPI blocks synthetic input in elevated games).
+                Keep Auto-PTT <strong>OFF</strong> for protected titles and use the QR Phone PWA
+                instead.
+              </p>
+            </div>
+          ) : null}
+
+          {isAutoRulesOpen ? (
+            <section
+              id="auto-profile-rules-panel"
+              className={styles.rulesPanel}
+              aria-label="Foreground window Auto-Profile rules"
+            >
+              <div className={styles.rulesHeader}>
+                <h2 className={styles.rulesTitle}>
+                  1 Hz Foreground-Window Auto-Profile Rules
+                </h2>
+                <span className={styles.rulesSub}>
+                  Switches active profile when a matching app window gains focus.
+                </span>
+              </div>
+
+              {autoProfileRules.length === 0 ? (
+                <p className={styles.rulesEmpty}>
+                  No Auto-Profile rules loaded. Connect to the desktop runtime to manage foreground
+                  window rules.
+                </p>
+              ) : (
+                <div className={styles.rulesList}>
+                  {autoProfileRules.map((rule) => {
+                    const hasBoundProfile = profiles.some(
+                      (profile) => profile.id === rule.target_profile_id,
+                    );
+                    return (
+                      <div
+                        key={rule.id}
+                        className={`${styles.ruleRow} ${
+                          !rule.enabled ? styles.ruleRowDisabled : ''
+                        }`}
+                      >
+                        <label className={styles.ruleToggleLabel}>
+                          <input
+                            type="checkbox"
+                            className={styles.ruleCheckbox}
+                            checked={rule.enabled}
+                            onChange={() => handleToggleAutoRule(rule.id)}
+                          />
+                          <span className={styles.ruleAppName}>{rule.app_name}</span>
+                        </label>
+
+                        <code className={styles.rulePattern}>{rule.window_title_pattern}</code>
+
+                        <select
+                          aria-label={`Target profile for ${rule.app_name}`}
+                          className={styles.pttSelect}
+                          value={rule.target_profile_id}
+                          onChange={(e) =>
+                            handleChangeRuleTargetProfile(rule.id, e.target.value)
+                          }
+                        >
+                          {!hasBoundProfile ? (
+                            <option value={rule.target_profile_id}>
+                              {rule.target_profile_id} (Not created)
+                            </option>
+                          ) : null}
+                          {profiles.map((profile) => (
+                            <option key={profile.id} value={profile.id}>
+                              {profile.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          ) : null}
+
           {viewState !== 'default' ? (
             <ViewStateBanner
               state={viewState}
@@ -1349,7 +1834,10 @@ export function DeckStudio({ previewMode = null }: DeckStudioProps) {
               onSecondaryAction={() => {
                 if (viewState === 'error') {
                   if (previewMode) setViewState('default');
-                  else void getAudioHealth().then(setAudioHealth).catch(() => {});
+                  else {
+                    openSetupWizard();
+                    void handleRunAudioHealthCheck();
+                  }
                 } else {
                   if (previewMode) setViewState('default');
                   else packFileInputRef.current?.click();
@@ -1387,27 +1875,43 @@ export function DeckStudio({ previewMode = null }: DeckStudioProps) {
                     ? -14.0
                     : pad.measured_lufs;
                 return (
-                  <PadButton
+                  <div
                     key={pad.id}
-                    id={pad.id}
-                    title={pad.title}
-                    mode={pad.mode}
-                    bus={pad.bus}
-                    category={pad.category}
-                    lufs={effectiveLufs}
-                    durationSec={pad.duration_ms / 1000}
-                    peaks={pad.peak_waveform}
-                    hotkey={pad.hotkey}
-                    chokeGroup={pad.choke_group}
-                    isPlaying={Boolean(runtime?.isPlaying)}
-                    progress={runtime?.progress ?? 0}
-                    startedAtMs={runtime?.startedAtMs}
-                    triggerNonce={runtime?.triggerNonce ?? 0}
-                    panicFading={Boolean(panicFadingIds[pad.id])}
-                    onTrigger={handleTriggerPad}
-                    onRelease={handleReleasePad}
-                    onPlaybackComplete={handlePlaybackComplete}
-                  />
+                    className={styles.padSlot}
+                    onContextMenu={(event) => {
+                      event.preventDefault();
+                      openRenameModal(pad);
+                    }}
+                  >
+                    <PadButton
+                      id={pad.id}
+                      title={pad.title}
+                      mode={pad.mode}
+                      bus={pad.bus}
+                      category={pad.category}
+                      lufs={effectiveLufs}
+                      durationSec={pad.duration_ms / 1000}
+                      peaks={pad.peak_waveform}
+                      hotkey={pad.hotkey}
+                      chokeGroup={pad.choke_group}
+                      isPlaying={Boolean(runtime?.isPlaying)}
+                      progress={runtime?.progress ?? 0}
+                      startedAtMs={runtime?.startedAtMs}
+                      triggerNonce={runtime?.triggerNonce ?? 0}
+                      panicFading={Boolean(panicFadingIds[pad.id])}
+                      onTrigger={handleTriggerPad}
+                      onRelease={handleReleasePad}
+                      onPlaybackComplete={handlePlaybackComplete}
+                    />
+                    <button
+                      type="button"
+                      className={styles.padRenameBtn}
+                      aria-label={`Rename ${pad.title}`}
+                      onClick={() => openRenameModal(pad)}
+                    >
+                      Rename
+                    </button>
+                  </div>
                 );
               })}
             </div>
@@ -1469,6 +1973,23 @@ export function DeckStudio({ previewMode = null }: DeckStudioProps) {
         previewMode={previewMode}
         onSaved={handleClipSaved}
         onClose={closeClipperModal}
+      />
+
+      <SetupWizard
+        isOpen={isSetupOpen}
+        onClose={closeSetupWizard}
+        report={healthReport}
+        isRunning={isHealthRunning}
+        errorMessage={healthError}
+        onRunCheck={handleRunAudioHealthCheck}
+        onToggleChecklistItem={handleToggleChecklistItem}
+      />
+
+      <RenamePadModal
+        pad={renamingPad}
+        previewMode={previewMode}
+        onRenamed={handlePadRenamed}
+        onClose={closeRenameModal}
       />
     </div>
   );

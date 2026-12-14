@@ -1,6 +1,9 @@
 //! Tauri v2 desktop shell entrypoints, shared engine state, IPC commands,
 //! system tray, global shortcuts, and embedded Axum server orchestration for KlipDeck.
 
+mod health;
+mod ptt;
+
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -46,6 +49,8 @@ const SETTING_ACTIVE_BOARD_ID: &str = "active_board_id";
 const SETTING_BUS_STATES: &str = "bus_states";
 const SETTING_AUTO_DUCKING_ENABLED: &str = "auto_ducking_enabled";
 const SETTING_DUCKING_ATTENUATION_DB: &str = "ducking_attenuation_db";
+const SETTING_PTT_CONFIG: &str = "ptt_config";
+const SETTING_AUTO_PROFILE_RULES: &str = "auto_profile_rules";
 
 const EVENT_KLIPDECK: &str = "klipdeck://event";
 const EVENT_IMPORT_PROGRESS: &str = "klipdeck://import-progress";
@@ -87,6 +92,7 @@ struct ImportProgressPayload {
 #[derive(Debug, Clone)]
 struct ActivePadPlayback {
     pad_id: String,
+    bus: PadBus,
     choke_group: Option<String>,
     mode: PlayMode,
     duration_ms: u64,
@@ -174,6 +180,13 @@ impl RuntimeEngineState {
             .map(|p| p.id.clone())
             .collect()
     }
+
+    fn active_sfx_voice_count(&self) -> usize {
+        self.active_pads
+            .iter()
+            .filter(|p| p.bus == PadBus::Sfx)
+            .count()
+    }
 }
 
 struct PlatformBackendHandle {
@@ -227,6 +240,36 @@ impl PlatformBackendHandle {
             false
         }
     }
+
+    fn probe_health_inputs(
+        &self,
+        selected_input_device_id: Option<String>,
+        backend_error: Option<String>,
+    ) -> health::HealthCheckInputs {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            let mut inputs = health::probe_backend_inputs(
+                &self.inner,
+                selected_input_device_id,
+                backend_error,
+            );
+            if !self.started {
+                inputs.watchdog_state = WatchdogState::FallbackDummyClock;
+            }
+            inputs
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            health::HealthCheckInputs {
+                platform: health::TargetPlatform::current(),
+                selected_input_device_id,
+                watchdog_state: WatchdogState::FallbackDummyClock,
+                silent_zero_mic_detected: false,
+                backend_error,
+                ..health::HealthCheckInputs::default()
+            }
+        }
+    }
 }
 
 pub struct AppState {
@@ -244,6 +287,8 @@ pub struct AppState {
     active_tails: AsyncMutex<Vec<ActiveTailEntry>>,
     server: AsyncMutex<Option<ServerHandle>>,
     backend: StdMutex<PlatformBackendHandle>,
+    ptt_engine: StdMutex<ptt::PttEngine>,
+    auto_profile_matcher: StdMutex<ptt::AutoProfileMatcher>,
     shortcut_map: StdMutex<HashMap<u32, ShortcutAction>>,
     global_shortcuts_available: AtomicBool,
     forwarder_shutdown_tx: watch::Sender<bool>,
@@ -280,6 +325,25 @@ impl AppState {
             while let Some(res) = rx.try_pop() {
                 drop(res);
             }
+        }
+    }
+
+    fn sync_ptt_profile(&self, profile_id: &str) {
+        if let Ok(mut ptt) = self.ptt_engine.lock() {
+            ptt.set_active_profile(Some(profile_id.to_string()), Instant::now());
+        }
+    }
+
+    fn sync_ptt_sfx_voices(&self, active_sfx_count: usize) {
+        if let Ok(mut ptt) = self.ptt_engine.lock() {
+            ptt.set_active_sfx_voices(active_sfx_count, Instant::now());
+        }
+    }
+
+    fn force_release_ptt(&self) {
+        if let Ok(mut ptt) = self.ptt_engine.lock() {
+            ptt.set_active_sfx_voices(0, Instant::now());
+            let _ = ptt.force_release();
         }
     }
 
@@ -322,22 +386,26 @@ impl AppState {
             let db = self.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
             db.list_profiles().map_err(|e| e.to_string())?
         };
-        let mut engine = self.engine.write().await;
-        engine.profiles = profiles.clone();
-        if !profiles.iter().any(|p| p.id == engine.active_profile_id) {
-            engine.active_profile_id = profiles.first().map(|p| p.id.clone()).unwrap_or_default();
-        }
-        let active_profile = profiles
-            .iter()
-            .find(|p| p.id == engine.active_profile_id);
-        let board_valid = active_profile
-            .map(|p| p.boards.iter().any(|b| b.id == engine.active_board_id))
-            .unwrap_or(false);
-        if !board_valid {
-            engine.active_board_id = active_profile
-                .and_then(|p| p.boards.first().map(|b| b.id.clone()))
-                .unwrap_or_default();
-        }
+        let active_profile_id = {
+            let mut engine = self.engine.write().await;
+            engine.profiles = profiles.clone();
+            if !profiles.iter().any(|p| p.id == engine.active_profile_id) {
+                engine.active_profile_id = profiles.first().map(|p| p.id.clone()).unwrap_or_default();
+            }
+            let active_profile = profiles
+                .iter()
+                .find(|p| p.id == engine.active_profile_id);
+            let board_valid = active_profile
+                .map(|p| p.boards.iter().any(|b| b.id == engine.active_board_id))
+                .unwrap_or(false);
+            if !board_valid {
+                engine.active_board_id = active_profile
+                    .and_then(|p| p.boards.first().map(|b| b.id.clone()))
+                    .unwrap_or_default();
+            }
+            engine.active_profile_id.clone()
+        };
+        self.sync_ptt_profile(&active_profile_id);
         Ok(profiles)
     }
 
@@ -483,7 +551,7 @@ impl AppState {
         let mut toggled_off = false;
         let mut stop_tail_ids: Vec<String> = Vec::new();
 
-        {
+        let post_stop_sfx_count = {
             let mut engine = self.engine.write().await;
 
             // Check choke group cut-offs
@@ -520,7 +588,8 @@ impl AppState {
                 }
                 PlayMode::OneShot | PlayMode::Hold => {}
             }
-        }
+            engine.active_sfx_voice_count()
+        };
 
         if !stop_tail_ids.is_empty() {
             let mut tails = self.active_tails.lock().await;
@@ -543,6 +612,7 @@ impl AppState {
             self.send_mixer_cmd(MixerCommand::StopPad {
                 pad_hash: hash_id(&pad.id),
             });
+            self.sync_ptt_sfx_voices(post_stop_sfx_count);
             for ev in stopped_events {
                 self.emit_and_broadcast(app, ev).await;
             }
@@ -601,17 +671,20 @@ impl AppState {
         self.send_mixer_cmd(MixerCommand::TriggerVoice(payload));
 
         let started_at_ms = Self::now_epoch_ms();
-        {
+        let active_sfx_count = {
             let mut engine = self.engine.write().await;
             engine.active_pads.push(ActivePadPlayback {
                 pad_id: pad.id.clone(),
+                bus: pad.bus,
                 choke_group: pad.choke_group.clone(),
                 mode: pad.mode,
                 duration_ms: pad.duration_ms,
                 started_at_ms,
                 started_instant: Instant::now(),
             });
-        }
+            engine.active_sfx_voice_count()
+        };
+        self.sync_ptt_sfx_voices(active_sfx_count);
         if let Some(handle) = tail_handle_opt {
             self.active_tails.lock().await.push(ActiveTailEntry {
                 pad_id: pad.id.clone(),
@@ -644,7 +717,7 @@ impl AppState {
 
         let mut stopped_duration: Option<u64> = None;
         let mut retired_tails = Vec::new();
-        {
+        let active_sfx_count = {
             let mut engine = self.engine.write().await;
             let mut kept = Vec::with_capacity(engine.active_pads.len());
             for active in engine.active_pads.drain(..) {
@@ -655,8 +728,10 @@ impl AppState {
                 }
             }
             engine.active_pads = kept;
-        }
+            engine.active_sfx_voice_count()
+        };
         if stopped_duration.is_some() {
+            self.sync_ptt_sfx_voices(active_sfx_count);
             let mut tails = self.active_tails.lock().await;
             let mut kept_tails = Vec::with_capacity(tails.len());
             for tail in tails.drain(..) {
@@ -697,7 +772,7 @@ impl AppState {
 
         let mut stopped_duration: Option<u64> = None;
         let mut retired_tails = Vec::new();
-        {
+        let active_sfx_count = {
             let mut engine = self.engine.write().await;
             let mut kept = Vec::with_capacity(engine.active_pads.len());
             for active in engine.active_pads.drain(..) {
@@ -708,6 +783,10 @@ impl AppState {
                 }
             }
             engine.active_pads = kept;
+            engine.active_sfx_voice_count()
+        };
+        if stopped_duration.is_some() {
+            self.sync_ptt_sfx_voices(active_sfx_count);
         }
         {
             let mut tails = self.active_tails.lock().await;
@@ -745,6 +824,7 @@ impl AppState {
 
     async fn exec_panic_stop_all(&self, app: &AppHandle) -> Result<(), String> {
         self.send_mixer_cmd(MixerCommand::PanicStopAll);
+        self.force_release_ptt();
 
         let stopped = {
             let mut engine = self.engine.write().await;
@@ -1057,6 +1137,51 @@ impl AppState {
         }
     }
 
+    async fn switch_active_profile_board(
+        &self,
+        app: &AppHandle,
+        profile_id: String,
+        board_id: String,
+    ) -> Result<(), String> {
+        let (auto_duck, att_db) = {
+            let mut engine = self.engine.write().await;
+            let profile = engine
+                .profiles
+                .iter()
+                .find(|p| p.id == profile_id)
+                .ok_or_else(|| format!("profile '{profile_id}' not found"))?;
+            if !profile.boards.iter().any(|b| b.id == board_id) {
+                return Err(format!(
+                    "board '{board_id}' not found in profile '{profile_id}'"
+                ));
+            }
+            let auto_duck = profile.auto_ducking_enabled;
+            let att_db = profile.ducking_attenuation_db;
+            engine.active_profile_id = profile_id.clone();
+            engine.active_board_id = board_id.clone();
+            engine.auto_ducking_enabled = auto_duck;
+            engine.ducking_attenuation_db = att_db;
+            (auto_duck, att_db)
+        };
+
+        self.sync_ptt_profile(&profile_id);
+
+        self.send_mixer_cmd(MixerCommand::SetAutoDucking {
+            enabled: auto_duck,
+            attenuation_db: att_db,
+        });
+
+        if let Ok(db) = self.db.lock() {
+            let _ = db.set_setting(SETTING_ACTIVE_PROFILE_ID, &profile_id);
+            let _ = db.set_setting(SETTING_ACTIVE_BOARD_ID, &board_id);
+        }
+
+        self.prewarm_active_board_headers().await;
+        self.sync_global_shortcuts(app).await;
+        self.sync_state_and_emit(app).await;
+        Ok(())
+    }
+
     async fn import_audio_from_local_path(
         &self,
         app: &AppHandle,
@@ -1083,10 +1208,10 @@ impl AppState {
 
         emit_progress("decoding", 15.0, None);
 
-        let raw_name = source_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("audio.wav");
+        let raw_name = strip_upload_staging_prefix(extract_original_filename(
+            display_path,
+            source_path,
+        ));
         let (safe_name, _ext) = match sanitize_upload_filename(raw_name) {
             Ok(pair) => pair,
             Err(err) => {
@@ -1138,11 +1263,7 @@ impl AppState {
 
         emit_progress("saving", 85.0, None);
 
-        let default_title = Path::new(&safe_name)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Imported Pad")
-            .replace(['_', '-'], " ");
+        let default_title = derive_original_pad_title(raw_name, &safe_name);
         let resolved_title = title
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
@@ -1279,6 +1400,7 @@ impl AppState {
         info!("Shutting down KlipDeck audio backend and embedded server");
 
         let _ = self.forwarder_shutdown_tx.send(true);
+        self.force_release_ptt();
 
         if let Ok(mut backend) = self.backend.lock() {
             backend.stop_cleanly();
@@ -1548,6 +1670,74 @@ fn rusqlite_params(id: &str) -> [&str; 1] {
     [id]
 }
 
+fn extract_original_filename<'a>(display_path: &'a str, source_path: &'a Path) -> &'a str {
+    display_path
+        .rsplit(['/', '\\'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| source_path.file_name().and_then(|n| n.to_str()))
+        .unwrap_or("audio.wav")
+}
+
+fn strip_upload_staging_prefix(name: &str) -> &str {
+    for prefix in ["upload-", "upload_"] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            if let Some((hex, tail)) = rest.split_once(['-', '_']) {
+                if !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                    if let Some((digits, original)) = tail.split_once('_') {
+                        if !digits.is_empty()
+                            && digits.chars().all(|c| c.is_ascii_digit())
+                            && !original.is_empty()
+                        {
+                            return original;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    name
+}
+
+fn derive_original_pad_title(raw_name: &str, safe_name: &str) -> String {
+    let raw_stem = Path::new(raw_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let fallback_stem = Path::new(safe_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    raw_stem
+        .or(fallback_stem)
+        .unwrap_or("Imported Pad")
+        .to_string()
+}
+
+fn repair_legacy_upload_title(title: &str, file_path: &str) -> Option<String> {
+    let (_, after_upload_marker) = file_path.split_once("_upload-")?;
+    let (hex, tail) = after_upload_marker.split_once('-')?;
+    if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let (digits, _) = tail.split_once('_')?;
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+
+    let expected_prefix = format!("upload {hex} {digits} ");
+    let stripped = title.strip_prefix(&expected_prefix)?.trim();
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
 #[tauri::command]
 async fn set_active_board(
     app: AppHandle,
@@ -1555,47 +1745,60 @@ async fn set_active_board(
     profile_id: String,
     board_id: String,
 ) -> Result<(), String> {
-    let (auto_duck, att_db) = {
-        let mut engine = self_engine_write(&state).await;
-        let profile = engine
-            .profiles
-            .iter()
-            .find(|p| p.id == profile_id)
-            .ok_or_else(|| format!("profile '{profile_id}' not found"))?;
-        if !profile.boards.iter().any(|b| b.id == board_id) {
-            return Err(format!(
-                "board '{board_id}' not found in profile '{profile_id}'"
-            ));
-        }
-        let auto_duck = profile.auto_ducking_enabled;
-        let att_db = profile.ducking_attenuation_db;
-        engine.active_profile_id = profile_id.clone();
-        engine.active_board_id = board_id.clone();
-        engine.auto_ducking_enabled = auto_duck;
-        engine.ducking_attenuation_db = att_db;
-        (auto_duck, att_db)
-    };
-
-    state.send_mixer_cmd(MixerCommand::SetAutoDucking {
-        enabled: auto_duck,
-        attenuation_db: att_db,
-    });
-
-    if let Ok(db) = state.db.lock() {
-        let _ = db.set_setting(SETTING_ACTIVE_PROFILE_ID, &profile_id);
-        let _ = db.set_setting(SETTING_ACTIVE_BOARD_ID, &board_id);
-    }
-
-    state.prewarm_active_board_headers().await;
-    state.sync_global_shortcuts(&app).await;
-    state.sync_state_and_emit(&app).await;
-    Ok(())
+    state
+        .switch_active_profile_board(&app, profile_id, board_id)
+        .await
 }
 
-async fn self_engine_write<'a>(
-    state: &'a State<'_, Arc<AppState>>,
-) -> tokio::sync::RwLockWriteGuard<'a, RuntimeEngineState> {
-    state.engine.write().await
+#[tauri::command]
+async fn rename_pad(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    pad_id: String,
+    title: String,
+) -> Result<SoundPad, String> {
+    let trimmed = title.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Clip name cannot be empty.".to_string());
+    }
+    if trimmed.chars().count() > 120 {
+        return Err("Clip name must be 120 characters or fewer.".to_string());
+    }
+
+    let existing_pad = {
+        let engine = state.engine.read().await;
+        engine
+            .profiles
+            .iter()
+            .flat_map(|p| p.boards.iter())
+            .flat_map(|b| b.pads.iter())
+            .find(|p| p.id == pad_id)
+            .cloned()
+    };
+
+    let mut pad = if let Some(pad) = existing_pad {
+        pad
+    } else {
+        let db = self_db_lock(&state)?;
+        let profiles = db.list_profiles().map_err(|e| e.to_string())?;
+        profiles
+            .into_iter()
+            .flat_map(|p| p.boards.into_iter())
+            .flat_map(|b| b.pads.into_iter())
+            .find(|p| p.id == pad_id)
+            .ok_or_else(|| format!("Clip '{pad_id}' not found."))?
+    };
+
+    pad.title = trimmed;
+
+    {
+        let db = self_db_lock(&state)?;
+        db.upsert_pad(&pad).map_err(|e| e.to_string())?;
+    }
+
+    state.refresh_profiles_from_db().await?;
+    state.sync_state_and_emit(&app).await;
+    Ok(pad)
 }
 
 #[tauri::command]
@@ -1815,6 +2018,108 @@ async fn enable_usb_bridge(state: State<'_, Arc<AppState>>) -> Result<AdbBridgeR
     Ok(setup_adb_reverse(port).await)
 }
 
+#[tauri::command]
+async fn run_audio_health_check(
+    state: State<'_, Arc<AppState>>,
+    play_tone: Option<bool>,
+) -> Result<health::AudioHealthReport, String> {
+    let backend_error = {
+        let engine = state.engine.read().await;
+        engine.health.error_message.clone()
+    };
+    let inputs = {
+        let backend = state
+            .backend
+            .lock()
+            .map_err(|_| "audio backend lock poisoned".to_string())?;
+        backend.probe_health_inputs(None, backend_error)
+    };
+    let report = health::run_health_check(
+        inputs,
+        Some(&state.mixer_cmd_tx),
+        Some(state.telemetry.as_ref()),
+        play_tone.unwrap_or(true),
+    )
+    .await;
+
+    {
+        let mut engine = state.engine.write().await;
+        engine.health.watchdog_state = report.watchdog_state;
+        engine.health.silent_zero_mic_detected = report.silent_zero_mic_detected;
+        engine.health.sample_rate_hz = report.sample_rate_hz;
+        engine.health.virtual_mic_name = report.virtual_mic_name.clone();
+    }
+
+    Ok(report)
+}
+
+#[tauri::command]
+async fn get_ptt_config(state: State<'_, Arc<AppState>>) -> Result<ptt::PttConfig, String> {
+    let engine = state
+        .ptt_engine
+        .lock()
+        .map_err(|_| "PTT engine lock poisoned".to_string())?;
+    Ok(engine.config().clone())
+}
+
+#[tauri::command]
+async fn set_ptt_config(
+    state: State<'_, Arc<AppState>>,
+    mut config: ptt::PttConfig,
+) -> Result<ptt::PttConfig, String> {
+    if config.anti_cheat_advisory.trim().is_empty() {
+        config.anti_cheat_advisory = ptt::ANTI_CHEAT_ADVISORY.to_string();
+    }
+    let json = serde_json::to_string(&config).map_err(|e| e.to_string())?;
+    {
+        let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.set_setting(SETTING_PTT_CONFIG, &json)
+            .map_err(|e| e.to_string())?;
+    }
+    let saved = {
+        let mut engine = state
+            .ptt_engine
+            .lock()
+            .map_err(|_| "PTT engine lock poisoned".to_string())?;
+        engine.set_config(config, Instant::now());
+        engine.config().clone()
+    };
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn get_auto_profile_rules(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<ptt::AutoProfileRule>, String> {
+    let matcher = state
+        .auto_profile_matcher
+        .lock()
+        .map_err(|_| "auto-profile matcher lock poisoned".to_string())?;
+    Ok(matcher.rules().to_vec())
+}
+
+#[tauri::command]
+async fn set_auto_profile_rules(
+    state: State<'_, Arc<AppState>>,
+    rules: Vec<ptt::AutoProfileRule>,
+) -> Result<Vec<ptt::AutoProfileRule>, String> {
+    let json = serde_json::to_string(&rules).map_err(|e| e.to_string())?;
+    {
+        let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.set_setting(SETTING_AUTO_PROFILE_RULES, &json)
+            .map_err(|e| e.to_string())?;
+    }
+    let saved = {
+        let mut matcher = state
+            .auto_profile_matcher
+            .lock()
+            .map_err(|_| "auto-profile matcher lock poisoned".to_string())?;
+        matcher.set_rules(rules);
+        matcher.rules().to_vec()
+    };
+    Ok(saved)
+}
+
 // ============================================================================
 // Setup, Tray, Background Loops & Entrypoint
 // ============================================================================
@@ -1968,7 +2273,7 @@ fn spawn_background_orchestration(
                     }
                     *tails = kept_tails;
                 }
-                {
+                let active_sfx_count = {
                     let mut engine = vu_state.engine.write().await;
                     let mut kept_pads = Vec::with_capacity(engine.active_pads.len());
                     for active in engine.active_pads.drain(..) {
@@ -1983,13 +2288,15 @@ fn spawn_background_orchestration(
                         }
                     }
                     engine.active_pads = kept_pads;
-                }
+                    engine.active_sfx_voice_count()
+                };
 
                 if !finished_tails.is_empty() {
                     tokio::task::spawn_blocking(move || drop(finished_tails));
                 }
 
                 if !completed_pads.is_empty() {
+                    vu_state.sync_ptt_sfx_voices(active_sfx_count);
                     for (pad_id, duration_ms) in completed_pads {
                         vu_state
                             .emit_and_broadcast(
@@ -2005,6 +2312,10 @@ fn spawn_background_orchestration(
                             .await;
                     }
                     vu_state.sync_state_and_emit(&vu_app).await;
+                }
+
+                if let Ok(mut ptt) = vu_state.ptt_engine.lock() {
+                    let _ = ptt.poll_release(Instant::now());
                 }
 
                 // 3. Poll watchdog / silent-zero status changes and emit AudioHealthStatus immediately.
@@ -2035,6 +2346,69 @@ fn spawn_background_orchestration(
 
         if let Ok(mut guard) = state_clone.background_tasks.lock() {
             guard.push(vu_task);
+        }
+
+        // Task C: 1 Hz foreground-window Auto-Profile matcher.
+        let ap_state = Arc::clone(&state_clone);
+        let ap_app = app_clone.clone();
+        let ap_task = tauri::async_runtime::spawn(async move {
+            let mut ticker = tokio::time::interval(ptt::AUTO_PROFILE_POLL_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            loop {
+                ticker.tick().await;
+                if ap_state.cleaned_up.load(Ordering::Acquire) {
+                    break;
+                }
+
+                let title = tokio::task::spawn_blocking(ptt::poll_active_window_title)
+                    .await
+                    .ok()
+                    .flatten();
+
+                let switch_event = {
+                    ap_state
+                        .auto_profile_matcher
+                        .lock()
+                        .ok()
+                        .and_then(|mut matcher| matcher.evaluate_window_title(title.as_deref()))
+                };
+
+                let Some(ev) = switch_event else {
+                    continue;
+                };
+
+                if let Err(err) = ptt::emit_auto_profile_switch(&ap_app, &ev) {
+                    debug!("{err}");
+                }
+
+                let target_board = {
+                    let engine = ap_state.engine.read().await;
+                    if engine.active_profile_id == ev.target_profile_id {
+                        None
+                    } else {
+                        engine
+                            .profiles
+                            .iter()
+                            .find(|p| p.id == ev.target_profile_id)
+                            .and_then(|p| p.boards.first())
+                            .map(|b| b.id.clone())
+                    }
+                };
+
+                if let Some(board_id) = target_board {
+                    if let Err(err) = ap_state
+                        .switch_active_profile_board(&ap_app, ev.target_profile_id, board_id)
+                        .await
+                    {
+                        debug!("auto-profile switch failed: {err}");
+                    }
+                }
+            }
+        });
+
+        if let Ok(mut guard) = state_clone.background_tasks.lock() {
+            guard.push(ap_task);
         }
     });
 
@@ -2070,6 +2444,20 @@ fn initialize_app_state(app: &AppHandle) -> Result<(), String> {
     let mut profiles = db
         .list_profiles()
         .map_err(|e| format!("failed to list profiles: {e}"))?;
+    for profile in &mut profiles {
+        for board in &mut profile.boards {
+            for pad in &mut board.pads {
+                if let Some(repaired_title) =
+                    repair_legacy_upload_title(&pad.title, &pad.file_path)
+                {
+                    pad.title = repaired_title;
+                    if let Err(err) = db.upsert_pad(pad) {
+                        warn!("failed to clean up legacy upload prefix for '{}': {err}", pad.id);
+                    }
+                }
+            }
+        }
+    }
     if profiles.is_empty() {
         let default_profile = BoardProfile {
             id: "profile-default".to_string(),
@@ -2144,6 +2532,26 @@ fn initialize_app_state(app: &AppHandle) -> Result<(), String> {
         .flatten()
         .and_then(|v| v.parse::<f32>().ok())
         .unwrap_or(active_profile.ducking_attenuation_db);
+
+    let mut ptt_config: ptt::PttConfig = db
+        .get_setting(SETTING_PTT_CONFIG)
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    if ptt_config.anti_cheat_advisory.trim().is_empty() {
+        ptt_config.anti_cheat_advisory = ptt::ANTI_CHEAT_ADVISORY.to_string();
+    }
+    let mut ptt_engine = ptt::PttEngine::new(ptt_config);
+    ptt_engine.set_active_profile(Some(active_profile_id.clone()), Instant::now());
+
+    let auto_profile_rules: Vec<ptt::AutoProfileRule> = db
+        .get_setting(SETTING_AUTO_PROFILE_RULES)
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_else(ptt::default_auto_profile_rules);
+    let auto_profile_matcher = ptt::AutoProfileMatcher::new(auto_profile_rules);
 
     // Boot AudioMixer + LiveClipper + OS AudioBackend (graceful fallback in headless CI).
     let (mut mixer, control) = AudioMixer::new_pair();
@@ -2393,6 +2801,8 @@ fn initialize_app_state(app: &AppHandle) -> Result<(), String> {
         active_tails: AsyncMutex::new(Vec::new()),
         server: AsyncMutex::new(server_handle_opt),
         backend: StdMutex::new(backend_handle),
+        ptt_engine: StdMutex::new(ptt_engine),
+        auto_profile_matcher: StdMutex::new(auto_profile_matcher),
         shortcut_map: StdMutex::new(HashMap::new()),
         global_shortcuts_available: AtomicBool::new(global_shortcuts_available),
         forwarder_shutdown_tx,
@@ -2436,6 +2846,7 @@ pub fn run() {
             delete_profile,
             save_board,
             set_active_board,
+            rename_pad,
             import_audio_file,
             import_audio_bytes,
             export_klipdeck_pack,
@@ -2443,6 +2854,11 @@ pub fn run() {
             import_klipdeck_pack_bytes,
             get_pairing_info,
             enable_usb_bridge,
+            run_audio_health_check,
+            get_ptt_config,
+            set_ptt_config,
+            get_auto_profile_rules,
+            set_auto_profile_rules,
         ])
         .build(tauri::generate_context!())
         .expect("error while building KlipDeck Tauri application");
@@ -2455,4 +2871,56 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod upload_naming_tests {
+    use super::*;
+
+    #[test]
+    fn extract_and_derive_original_filename_avoids_upload_staging_prefix() {
+        let tmp_path = Path::new("/tmp/upload-18f12212e873503b-1_Hindi_Meme_Abey_Saale.mp3");
+        let raw_name = strip_upload_staging_prefix(extract_original_filename(
+            "Hindi Meme Abey Saale.mp3",
+            tmp_path,
+        ));
+        assert_eq!(raw_name, "Hindi Meme Abey Saale.mp3");
+
+        let (safe_name, ext) = sanitize_upload_filename(raw_name).expect("valid filename");
+        assert_eq!(ext, "mp3");
+        assert_eq!(safe_name, "Hindi_Meme_Abey_Saale.mp3");
+        assert_eq!(
+            derive_original_pad_title(raw_name, &safe_name),
+            "Hindi Meme Abey Saale"
+        );
+    }
+
+    #[test]
+    fn strip_upload_staging_prefix_strips_when_fallback_path_is_staged() {
+        assert_eq!(
+            strip_upload_staging_prefix("upload-18f12212e873503b-1_Air_Horn.mp3"),
+            "Air_Horn.mp3"
+        );
+        assert_eq!(
+            strip_upload_staging_prefix("upload_custom_track.mp3"),
+            "upload_custom_track.mp3"
+        );
+    }
+
+    #[test]
+    fn repair_legacy_upload_title_only_fixes_matching_upload_token() {
+        let repaired = repair_legacy_upload_title(
+            "upload 18f12212e873503b 1 Hindi Meme Abey Saale",
+            "/home/user/.local/share/klipdeck/audio/pad-18f12212e873503b-2_upload-18f12212e873503b-1_Hindi_Meme_Abey_Saale.mp3",
+        );
+        assert_eq!(repaired.as_deref(), Some("Hindi Meme Abey Saale"));
+
+        assert_eq!(
+            repair_legacy_upload_title(
+                "upload showcase clip",
+                "/home/user/.local/share/klipdeck/audio/pad-abc-1_upload_showcase_clip.mp3"
+            ),
+            None
+        );
+    }
 }

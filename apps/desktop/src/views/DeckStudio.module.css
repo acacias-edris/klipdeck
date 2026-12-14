@@ -213,6 +213,31 @@
   background-color: var(--status-warning);
 }
 
+.setupButton {
+  min-height: 36px;
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 90ms var(--ease-tactile, cubic-bezier(0.2, 0, 0, 1)),
+    border-color 140ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .setupButton:hover {
+    border-color: var(--accent-primary);
+  }
+}
+
+.setupButton:active {
+  transform: scale(0.97);
+}
+
 .qrButton {
   min-height: 36px;
   padding: 6px 14px;
@@ -502,6 +527,243 @@
   cursor: not-allowed;
 }
 
+.automationStrip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-surface);
+}
+
+.automationControls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.pttToggleBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: transform 90ms var(--ease-tactile, cubic-bezier(0.2, 0, 0, 1)),
+    border-color 140ms ease,
+    background-color 140ms ease;
+}
+
+.pttToggleBtn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.pttToggleBtn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.pttIndicator {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background-color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.pttToggleBtnActive {
+  border-color: var(--status-warning);
+  background-color: color-mix(in srgb, var(--status-warning) 14%, var(--bg-surface));
+  color: var(--status-warning);
+}
+
+.pttToggleBtnActive .pttIndicator {
+  background-color: var(--status-warning);
+}
+
+.pttKeyField {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pttFieldLabel {
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.pttSelect {
+  min-height: 34px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.pttTailMeta {
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 12px;
+}
+
+.antiCheatBanner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--status-warning);
+  background-color: color-mix(in srgb, var(--status-warning) 12%, var(--bg-surface));
+}
+
+.antiCheatHeader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.antiCheatTitle {
+  color: var(--status-warning);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.antiCheatDisableBtn {
+  min-height: 28px;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--status-warning);
+  background-color: var(--bg-surface);
+  color: var(--status-warning);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.antiCheatCopy {
+  margin: 0;
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.rulesPanel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-surface);
+}
+
+.rulesHeader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rulesTitle {
+  margin: 0;
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.rulesSub {
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 12px;
+}
+
+.rulesEmpty {
+  margin: 0;
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 12px;
+}
+
+.rulesList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ruleRow {
+  display: grid;
+  grid-template-columns: minmax(140px, 1fr) minmax(140px, 1.4fr) minmax(160px, 1fr);
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-elevated);
+}
+
+@media (max-width: 780px) {
+  .ruleRow {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.ruleRowDisabled {
+  opacity: 0.6;
+}
+
+.ruleToggleLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.ruleCheckbox {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent-primary);
+  cursor: pointer;
+}
+
+.ruleAppName {
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.rulePattern {
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .filterEmptyBox {
   display: flex;
   flex-direction: column;
@@ -524,6 +786,43 @@
   grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 12px;
   align-content: start;
+}
+
+.padSlot {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.padRenameBtn {
+  min-height: 26px;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-surface);
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    color 140ms ease,
+    border-color 140ms ease,
+    background-color 140ms ease,
+    transform var(--dur-press, 90ms) var(--ease-tactile, cubic-bezier(0.2, 0, 0, 1));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .padRenameBtn:hover {
+    background-color: var(--bg-elevated);
+    border-color: var(--accent-primary);
+    color: var(--text-primary);
+  }
+}
+
+.padRenameBtn:active {
+  transform: scale(0.97);
 }
 
 @media (max-width: 1320px) {
@@ -578,13 +877,19 @@
 .searchTrigger:focus-visible,
 .clipperButton:focus-visible,
 .healthPill:focus-visible,
+.setupButton:focus-visible,
 .qrButton:focus-visible,
 .createInput:focus-visible,
 .createSubmitBtn:focus-visible,
 .noticeDismissBtn:focus-visible,
 .boardTab:focus-visible,
 .filterTab:focus-visible,
-.ioBtn:focus-visible {
+.ioBtn:focus-visible,
+.pttToggleBtn:focus-visible,
+.pttSelect:focus-visible,
+.antiCheatDisableBtn:focus-visible,
+.ruleCheckbox:focus-visible,
+.padRenameBtn:focus-visible {
   outline: 2px solid var(--accent-primary);
   outline-offset: 2px;
 }
@@ -592,14 +897,20 @@
 @media (prefers-reduced-motion: reduce) {
   .profilePill,
   .clipperButton,
+  .setupButton,
   .qrButton,
-  .ioBtn {
+  .ioBtn,
+  .pttToggleBtn,
+  .padRenameBtn {
     transition: none;
   }
   .profilePill:active,
   .clipperButton:active,
+  .setupButton:active,
   .qrButton:active,
-  .ioBtn:active:not(:disabled) {
+  .ioBtn:active:not(:disabled),
+  .pttToggleBtn:active:not(:disabled),
+  .padRenameBtn:active {
     transform: none;
   }
 }

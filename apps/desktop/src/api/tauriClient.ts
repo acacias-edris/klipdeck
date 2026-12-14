@@ -14,9 +14,13 @@ import type {
 } from '@klipdeck/shared-ui';
 import type {
   AdbBridgeReport,
+  AudioHealthReport,
+  AutoProfileRule,
+  AutoProfileSwitchEvent,
   ClipSnapshotDto,
   ImportProgressEvent,
   PairingInfoDto,
+  PttConfig,
 } from '../types/ipc';
 
 export function isTauriRuntime(): boolean {
@@ -141,6 +145,10 @@ export async function setActiveBoard(profileId: string, boardId: string): Promis
   await callCommand<void>('set_active_board', { profileId, boardId });
 }
 
+export async function renamePad(padId: string, title: string): Promise<SoundPad> {
+  return callCommand<SoundPad>('rename_pad', { padId, title });
+}
+
 export interface ImportAudioOptions {
   boardId: string;
   title?: string;
@@ -209,6 +217,37 @@ export async function getPairingInfo(): Promise<PairingInfoDto> {
 
 export async function enableUsbBridge(): Promise<AdbBridgeReport> {
   return callCommand<AdbBridgeReport>('enable_usb_bridge');
+}
+
+export async function runAudioHealthCheck(playTone = true): Promise<AudioHealthReport> {
+  return callCommand<AudioHealthReport>('run_audio_health_check', { playTone });
+}
+
+export async function getPttConfig(): Promise<PttConfig> {
+  return callCommand<PttConfig>('get_ptt_config');
+}
+
+export async function setPttConfig(config: PttConfig): Promise<PttConfig> {
+  return callCommand<PttConfig>('set_ptt_config', { config });
+}
+
+export async function getAutoProfileRules(): Promise<AutoProfileRule[]> {
+  return callCommand<AutoProfileRule[]>('get_auto_profile_rules');
+}
+
+export async function setAutoProfileRules(rules: AutoProfileRule[]): Promise<AutoProfileRule[]> {
+  return callCommand<AutoProfileRule[]>('set_auto_profile_rules', { rules });
+}
+
+export async function listenAutoProfileSwitch(
+  handler: (event: AutoProfileSwitchEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<AutoProfileSwitchEvent>('klipdeck://auto-profile-switch', (event) => {
+    handler(event.payload);
+  });
 }
 
 export async function listenKlipdeckEvents(

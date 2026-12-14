@@ -572,14 +572,7 @@ fn encode_sample(sample: f32, encoding: SampleEncoding, dst: &mut [u8]) {
         SampleEncoding::I24Packed => {
             let v = ((clamped * 8_388_607.0).round() as i32).clamp(-8_388_608, 8_388_607);
             let bytes = v.to_le_bytes();
-            if let (Some(d0), Some(d1), Some(d2), Some(&b0), Some(&b1), Some(&b2)) = (
-                dst.get_mut(0),
-                dst.get_mut(1),
-                dst.get_mut(2),
-                bytes.first(),
-                bytes.get(1),
-                bytes.get(2),
-            ) {
+            if let (Some([d0, d1, d2]), Some(&[b0, b1, b2])) = (dst.get_mut(..3), bytes.get(..3)) {
                 *d0 = b0;
                 *d1 = b1;
                 *d2 = b2;

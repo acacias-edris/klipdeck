@@ -25,6 +25,7 @@ jobs:
 
     steps:
       - name: Enforce release tag ref
+        shell: bash
         run: |
           if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
             echo "Release workflow must run on a v* tag ref (got ${GITHUB_REF})." >&2

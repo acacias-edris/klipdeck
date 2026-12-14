@@ -6,13 +6,13 @@ pub mod decoder;
 pub mod denoise;
 pub mod mixer;
 
-use tracing as _;
-
 #[cfg(target_os = "linux")]
-use pipewire as _;
+pub mod linux_pipewire;
 
 #[cfg(target_os = "windows")]
-use wasapi as _;
+pub mod windows_wasapi;
+
+use tracing as _;
 
 /// Internal locked DSP sample rate in Hz.
 pub const INTERNAL_SAMPLE_RATE_HZ: u32 = 48_000;

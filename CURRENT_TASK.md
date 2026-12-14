@@ -1,31 +1,24 @@
-# CURRENT_TASK.md — Milestone 2: Locked Contracts, SQLite Store & Pure-Rust DSP Engine
+# CURRENT_TASK.md — Milestone 3: Hardened OS Audio Backends (Linux PipeWire + Windows WASAPI)
 
-## Execution Mode
-- **Mode:** `/goal` (`agy` CLI, `Acc1` or `Acc2` if `/usage < 35%`, `Gemini 4 Hydrogen`, `/effort Medium`)
-- **Rule:** Lock canonical cross-crate/TS contracts, SQLite storage, `.klipdeck` pack I/O, and the pure-Rust 48 kHz DSP engine. Do NOT implement OS-specific PipeWire or WASAPI streams yet (those belong to M3).
+## Execution Metadata
+- **Assigned Platform:** Google Antigravity Desktop App (`Acc2`, `Gemini 4 Hydrogen`, `/effort Medium`)
+- **Execution Mode:** Micro-`/swarm` (2 non-overlapping file-owning workers + 1 read-only `@verifier`)
+- **Pre-Flight `/usage` Required:** `>= 40–50%` remaining on `Acc2`
+- **Locked Contracts (Read-Only):** `crates/klipdeck-audio/src/backend.rs`, `crates/klipdeck-core/src/protocol.rs`, `packages/shared-ui/src/types/protocol.ts`, `packages/shared-ui/src/styles/tokens.css`
 
-## Exact File Ownership & Deliverables
-1. **Locked Cross-Language Contracts (LOCKED after M2):**
-   - `crates/klipdeck-core/src/protocol.rs` and exact TypeScript mirror `packages/shared-ui/src/types/protocol.ts`:
-     - `BoardProfile`, `SoundPad` (`PlayMode`: `OneShot | Restart | Toggle | Hold | Loop`, `choke_group`, `lufs_gain_db`, `loop_start_ms`, `loop_end_ms`, `peak_waveform`)
-     - `ClientCommand` (`TriggerPad`, `ReleasePad`, `StopPad`, `PanicStopAll`, `SetBusGain`, `SetAutoDucking`, `RequestClipSnapshot`, `SaveTrimmedClip`)
-     - `ServerEvent` (`StateSync`, `PadProgress`, `VuLevels`, `ClipPreviewReady`, `AudioHealthStatus` including `silent_zero_mic_detected` and `watchdog_state`)
-2. **Local Persistence & Portable Packs (`crates/klipdeck-core/src/`):**
-   - `db.rs`: Bundled `rusqlite` in WAL mode with `STRICT` tables for profiles, boards, pads, pre-computed `-14.0 LUFS` offsets, compact peak arrays, and settings.
-   - `pack.rs`: Portable `.klipdeck` ZIP archive export/import with strict Zip-Slip path sanitization (reject `..`, absolute paths, and symlink escapes).
-   - Export modules cleanly from `crates/klipdeck-core/src/lib.rs`.
-3. **Cross-Platform Backend Trait & Watchdog (`crates/klipdeck-audio/src/backend.rs` — LOCKED after M2):**
-   - Define `AudioBackend` trait, `AudioDeviceInfo`, `WatchdogStatus` (`Active`, `FallbackDummyClock`, `Rebinding`), and a reusable lock-free `CallbackWatchdog` atomic heartbeat monitor (`>500 ms` stall threshold).
-4. **Hardened Pure-Rust 48 kHz DSP Engine (`crates/klipdeck-audio/src/`):**
-   - `decoder.rs`: `symphonia 0.6.1` + `rubato 5.0.1` (resample 8/16/44.1/48/96 kHz mono/stereo to 48 kHz stereo `f32`) + `ebur128 0.1.11` (`-14.0 LUFS` gain offset). Implement **hybrid streaming clip loading**: cache ONLY the first **64 KB pre-decoded PCM header** of active-board pads in RAM for 0 ms trigger start, and stream clip tails from a background disk-reader thread via pre-allocated lock-free `ringbuf 0.6.0` SPSC channels.
-   - `denoise.rs`: Strict Bus 1 vocal chain with zero per-frame heap allocation: `80 Hz 2nd-order Butterworth HPF` -> `480-sample (10 ms @ 48 kHz) lock-free FIFO frame adapter` -> `nnnoiseless 0.5.2` (RNNoise) -> `soft expander/noise gate`.
-   - `mixer.rs`: Lock-free `ringbuf 0.6.0` command receiver, 3 buses (Bus 1: Mic via `denoise.rs` + Speech Envelope Detector; Bus 2: Ambience/Loop with choke groups; Bus 3: up to 16 simultaneous SFX voices), exponential per-sample parameter smoothing on all gain/ducking changes, **5 ms de-click linear/cosine fade-out** (240 samples @ 48 kHz) on `PanicStopAll`, choke cut-offs, and `ReleasePad`, sidechain auto-ducking (`-10 dB`), dual output mix (Virtual Mic Out vs. Local Monitor Out with mic muted in monitor by default), and `-1.0 dBTP` brickwall limiter.
-   - `clipper.rs`: 30-second 48 kHz stereo `f32` rolling ring buffer (~11.5 MB RAM), 120-bar peak waveform summary generator, and lossless trim-to-WAV export.
-   - Export modules cleanly from `crates/klipdeck-audio/src/lib.rs` (update `Cargo.toml` only if adding small pure-Rust helpers like `zip`/`hound` needed for `.klipdeck` or WAV export).
+## Objective
+Implement native Linux PipeWire (`pipewire 0.10.1`) and Windows WASAPI (`wasapi 0.21.0`) audio backends against the locked `AudioBackend` trait with full real-time thread safety, `CallbackWatchdog` (>500 ms dummy-clock fallback), 48 kHz endpoint isolation, adaptive clock-drift resampling, per-app loopback capture for `clipper.rs`, and OS mic-privacy silent-zero diagnostics.
 
-## MUST NOT Touch
-- `AGENTS.md`, `ARCHITECTURE.md`, `DESIGN_SYSTEM.md`, `DOCS_REFERENCE.md`, `packages/shared-ui/src/styles/tokens.css`, `apps/**`, `crates/klipdeck-server/**`, `src-tauri/**`.
+## File-Ownership Slices
+| Worker Role | Owns (Editable Files) | MUST NOT Touch | Deliverable |
+| :--- | :--- | :--- | :--- |
+| `@linux-pw` | `crates/klipdeck-audio/src/linux_pipewire.rs`, `crates/klipdeck-audio/tests/pipewire_smoke.rs` | `windows_wasapi.rs`, `backend.rs`, `protocol.rs`, `apps/**` | `PipeWireBackend` on dedicated `std::thread`, virtual mic (`Audio/Source/Virtual`, `FL`/`FR`), mic/monitor/app capture, 48 kHz boundary resampling, `CallbackWatchdog` (>500 ms dummy clock), clean `Drop` teardown |
+| `@win-wasapi` | `crates/klipdeck-audio/src/windows_wasapi.rs` | `linux_pipewire.rs`, `backend.rs`, `protocol.rs`, `apps/**` | `WasapiBackend` (`#[cfg(target_os = "windows")]`), VB-Cable/BT-HFP/Exclusive Mode detection, shared event-driven mic/virtual/monitor streams, adaptive clock-drift resampling, Process Loopback (`Discord.exe` PID), `IMMNotificationClient` + `CallbackWatchdog` (>500 ms dummy clock), 500 ms pure-`0.0` `silent_zero_mic_detected` |
+| `@verifier` | **Read-Only** | All source files | Run `klipdeck-audio-audit` checklist, verify `#[cfg(target_os)]` gates & file ownership, run deterministic Cargo checks/tests, bounce exact compiler/safety failures to the owning worker |
 
-## Verification Gate (All Must Exit 0)
-```bash
-CARGO_BUILD_JOBS=2 cargo test -p klipdeck-core -p klipdeck-audio && pnpm typecheck
+## Deterministic Definition of Done
+- [ ] `klipdeck-audio-audit` reports `PASS` (zero `Mutex`, heap allocations, logging, or `unwrap()` inside audio callbacks)
+- [ ] `CARGO_BUILD_JOBS=2 cargo check --workspace` exits 0
+- [ ] `CARGO_BUILD_JOBS=2 cargo test -p klipdeck-audio` passes 100%
+- [ ] Linux Mint PipeWire smoke test creates `"KlipDeck Virtual Mic"` cleanly and leaves zero orphaned nodes on exit
+- [ ] Windows target compiles cleanly via GitHub Actions (`windows-latest`)

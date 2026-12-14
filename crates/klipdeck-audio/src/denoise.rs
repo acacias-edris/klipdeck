@@ -184,10 +184,17 @@ impl ButterworthHpf80 {
 
     #[inline]
     pub fn process_sample(&mut self, x: f32) -> f32 {
-        let y = self.b0 * x + self.z1;
-        self.z1 = self.b1 * x - self.a1 * y + self.z2;
-        self.z2 = self.b2 * x - self.a2 * y;
-        y
+        let clean_x = if x.is_finite() { x } else { 0.0 };
+        let y = self.b0 * clean_x + self.z1;
+        self.z1 = self.b1 * clean_x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * clean_x - self.a2 * y;
+        if y.is_finite() {
+            y
+        } else {
+            self.z1 = 0.0;
+            self.z2 = 0.0;
+            0.0
+        }
     }
 }
 
@@ -234,7 +241,9 @@ impl VocalDenoiser {
         let len = input.len().min(output.len());
         if !self.enabled {
             if let (Some(src), Some(dst)) = (input.get(..len), output.get_mut(..len)) {
-                dst.copy_from_slice(src);
+                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                    *d = if s.is_finite() { s } else { 0.0 };
+                }
             }
             return;
         }
@@ -256,12 +265,20 @@ impl VocalDenoiser {
             |frame_in, frame_out| {
                 // nnnoiseless expects i16-scaled f32 in [-32768.0, 32767.0].
                 for (dst, &src) in rn_in.iter_mut().zip(frame_in.iter()) {
-                    *dst = src * 32_768.0;
+                    *dst = if src.is_finite() {
+                        (src * 32_768.0).clamp(-32_768.0, 32_767.0)
+                    } else {
+                        0.0
+                    };
                 }
                 let _vad = rnnoise.process_frame(rn_out, rn_in);
 
                 for (dst, &src_scaled) in frame_out.iter_mut().zip(rn_out.iter()) {
-                    let s = src_scaled * (1.0 / 32_768.0);
+                    let s = if src_scaled.is_finite() {
+                        src_scaled * (1.0 / 32_768.0)
+                    } else {
+                        0.0
+                    };
                     let abs_s = s.abs();
                     let env_coeff = if abs_s > *gate_env { attack } else { release };
                     *gate_env += env_coeff * (abs_s - *gate_env);

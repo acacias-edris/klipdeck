@@ -1,9 +1,6 @@
+import { useCallback } from 'react';
 import type { ViewPreviewState } from '@klipdeck/shared-ui';
-import {
-  DECK_PROFILES,
-  INITIAL_BUS_FADERS,
-  INITIAL_BUS_METERS,
-} from '../../desktop/src/mocks/deckFixtures';
+import { useDeckSocket } from './hooks/useDeckSocket';
 import { PadGrid } from './views/PadGrid';
 
 function readPreviewState(): ViewPreviewState {
@@ -15,12 +12,39 @@ function readPreviewState(): ViewPreviewState {
 }
 
 export function App() {
+  const previewState = readPreviewState();
+  const socket = useDeckSocket({ enabled: previewState === 'default' });
+  const { requestClipSnapshot } = socket;
+  const handleRequestClip10s = useCallback(() => {
+    requestClipSnapshot(10000);
+  }, [requestClipSnapshot]);
+
   return (
     <PadGrid
-      profiles={DECK_PROFILES}
-      initialFaders={INITIAL_BUS_FADERS}
-      initialMeters={INITIAL_BUS_METERS}
-      initialPreviewState={readPreviewState()}
+      profiles={socket.profiles}
+      activeProfileId={socket.activeProfileId}
+      activeBoardId={socket.activeBoardId}
+      busStates={socket.busStates}
+      autoDuckingEnabled={socket.autoDuckingEnabled}
+      padRuntime={socket.padRuntime}
+      connectionStatus={socket.connectionStatus}
+      hasSyncedOnce={socket.hasSyncedOnce}
+      audioHealth={socket.audioHealth}
+      previewState={previewState}
+      clipModalOpen={socket.clipModalOpen}
+      clipPreview={socket.clipPreview}
+      clipStatus={socket.clipStatus}
+      clipError={socket.clipError}
+      subscribeVuLevels={socket.subscribeVuLevels}
+      onTriggerPad={socket.triggerPad}
+      onReleasePad={socket.releasePad}
+      onPlaybackComplete={socket.completeLocalPlayback}
+      onPanicStop={socket.panicStopAll}
+      onSetBusGain={socket.setBusGain}
+      onRequestClipSnapshot={handleRequestClip10s}
+      onSaveAndPlayClip={socket.saveAndPlayClip}
+      onCloseClipper={socket.closeClipper}
+      onReconnect={socket.reconnectNow}
     />
   );
 }

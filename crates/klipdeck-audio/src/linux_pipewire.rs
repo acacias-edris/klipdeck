@@ -35,7 +35,7 @@ use ringbuf::traits::*;
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{
-    Adjustable, Async, FixedAsync, PolynomialDegree, Resampler, SincInterpolationParameters,
+    Async, FixedAsync, PolynomialDegree, Resampler, SincInterpolationParameters,
     SincInterpolationType, WindowFunction,
 };
 
@@ -50,8 +50,6 @@ use crate::{INTERNAL_CHANNELS, INTERNAL_SAMPLE_RATE_HZ};
 const MAX_CALLBACK_FRAMES: usize = 8192;
 const BOUNDARY_STAGING_FRAMES: usize = 16_384;
 const RINGBUF_FRAME_CAP: usize = 16_384;
-const MONITOR_TARGET_FILL_FRAMES: usize = 1024;
-const MONITOR_HYSTERESIS_FRAMES: usize = 384;
 const DUMMY_CLOCK_FRAMES_10MS: usize = 480;
 const WATCHDOG_POLL_INTERVAL_MS: u64 = 100;
 const HOT_REBIND_RETRY_MS: u64 = 500;
@@ -243,7 +241,6 @@ impl BoundaryResampler {
 struct MonitorOutputResampler {
     dst_channels: usize,
     resampler: Async<f32>,
-    in_scratch: Vec<f32>,
     out_scratch: Vec<f32>,
     out_staging: Vec<f32>,
     out_staging_frames: usize,
@@ -285,103 +282,68 @@ impl MonitorOutputResampler {
             .map_err(|e| BackendError::StreamError(format!("monitor sinc resampler: {e}")))?
         };
 
-        let in_cap = resampler.input_frames_max().max(MAX_CALLBACK_FRAMES);
         let out_cap = resampler.output_frames_max().max(MAX_CALLBACK_FRAMES);
 
         Ok(Self {
             dst_channels,
             resampler,
-            in_scratch: vec![0.0_f32; in_cap * 2],
             out_scratch: vec![0.0_f32; out_cap * 2],
             out_staging: vec![0.0_f32; BOUNDARY_STAGING_FRAMES * 2],
             out_staging_frames: 0,
         })
     }
 
-    fn fill_interleaved(
-        &mut self,
-        mon_cons: &mut HeapCons<f32>,
-        dst_bytes: &mut [u8],
-        max_frames: usize,
-        gain: f32,
-    ) -> usize {
-        let occ_frames = mon_cons.occupied_len() / 2;
+    fn input_frames_next(&self) -> usize {
+        self.resampler.input_frames_next()
+    }
 
-        // Bound runaway latency if monitor stream fell behind.
-        if occ_frames > MONITOR_TARGET_FILL_FRAMES * 6 {
-            let drop_frames = occ_frames.saturating_sub(MONITOR_TARGET_FILL_FRAMES);
-            mon_cons.skip(drop_frames * 2);
-        }
+    fn staged_frames(&self) -> usize {
+        self.out_staging_frames
+    }
 
-        // Proportional adaptive clock-drift compensation (~+-0.5%).
-        let current_occ = mon_cons.occupied_len() / 2;
-        let rel_ratio = if current_occ > MONITOR_TARGET_FILL_FRAMES + MONITOR_HYSTERESIS_FRAMES {
-            0.997
-        } else if current_occ < MONITOR_TARGET_FILL_FRAMES.saturating_sub(MONITOR_HYSTERESIS_FRAMES)
-        {
-            1.003
-        } else {
-            let err =
-                (current_occ as f64) - (MONITOR_TARGET_FILL_FRAMES as f64);
-            (1.0 - (err * 0.000_005)).clamp(0.996, 1.004)
-        };
-        let _ = self.resampler.set_resample_ratio_relative(rel_ratio, true);
-
+    fn push_48k_chunk(&mut self, stereo_48k: &[f32]) -> bool {
+        let in_req = self.resampler.input_frames_next();
+        let out_need = self.resampler.output_frames_next();
         let stage_cap_frames = self.out_staging.len() / 2;
-        let in_cap_frames = self.in_scratch.len() / 2;
         let out_cap_frames = self.out_scratch.len() / 2;
-
-        while self.out_staging_frames < max_frames {
-            let in_req = self.resampler.input_frames_next();
-            let out_need = self.resampler.output_frames_next();
-            if in_req == 0
-                || in_req > in_cap_frames
-                || out_need > out_cap_frames
-                || self.out_staging_frames + out_need > stage_cap_frames
-            {
-                break;
-            }
-            if mon_cons.occupied_len() < in_req * 2 {
-                break;
-            }
-            let Some(in_buf) = self.in_scratch.get_mut(..in_req * 2) else {
-                break;
-            };
-            let popped = mon_cons.pop_slice(in_buf);
-            if popped < in_req * 2 {
-                if let Some(tail) = in_buf.get_mut(popped..) {
-                    tail.fill(0.0);
-                }
-            }
-            let Ok(in_adapter) = InterleavedSlice::new(in_buf, 2, in_req) else {
-                break;
-            };
-            let Ok(mut out_adapter) =
-                InterleavedSlice::new_mut(&mut self.out_scratch, 2, out_cap_frames)
-            else {
-                break;
-            };
-            let Ok((_, produced)) =
-                self.resampler
-                    .process_into_buffer(&in_adapter, &mut out_adapter, None)
-            else {
-                break;
-            };
-            if produced > 0 {
-                let dst_start = self.out_staging_frames * 2;
-                let dst_end = dst_start + produced * 2;
-                if let (Some(src), Some(dst)) = (
-                    self.out_scratch.get(..produced * 2),
-                    self.out_staging.get_mut(dst_start..dst_end),
-                ) {
-                    dst.copy_from_slice(src);
-                    self.out_staging_frames += produced;
-                } else {
-                    break;
-                }
+        if in_req == 0
+            || stereo_48k.len() < in_req * 2
+            || out_need > out_cap_frames
+            || self.out_staging_frames + out_need > stage_cap_frames
+        {
+            return false;
+        }
+        let Ok(in_adapter) = InterleavedSlice::new(&stereo_48k[..in_req * 2], 2, in_req) else {
+            return false;
+        };
+        let Ok(mut out_adapter) =
+            InterleavedSlice::new_mut(&mut self.out_scratch, 2, out_cap_frames)
+        else {
+            return false;
+        };
+        let Ok((_, produced)) =
+            self.resampler
+                .process_into_buffer(&in_adapter, &mut out_adapter, None)
+        else {
+            return false;
+        };
+        if produced > 0 {
+            let dst_start = self.out_staging_frames * 2;
+            let dst_end = dst_start + produced * 2;
+            if let (Some(src), Some(dst)) = (
+                self.out_scratch.get(..produced * 2),
+                self.out_staging.get_mut(dst_start..dst_end),
+            ) {
+                dst.copy_from_slice(src);
+                self.out_staging_frames += produced;
+            } else {
+                return false;
             }
         }
+        true
+    }
 
+    fn drain_to_bytes(&mut self, dst_bytes: &mut [u8], max_frames: usize, gain: f32) -> usize {
         let frames_to_write = max_frames.min(dst_bytes.len() / (self.dst_channels * 4));
         let available = self.out_staging_frames.min(frames_to_write);
         let frame_bytes = self.dst_channels * 4;
@@ -486,6 +448,7 @@ pub fn evaluate_watchdog_transition(
 
 /// Probes whether a live PipeWire daemon socket is reachable in the current environment.
 pub fn is_pipewire_available() -> bool {
+    pw::init();
     let Ok(mainloop) = MainLoopBox::new(None) else {
         return false;
     };
@@ -724,6 +687,7 @@ enum DeviceDirectionFilter {
 fn enumerate_pipewire_devices(
     filter: DeviceDirectionFilter,
 ) -> Result<Vec<AudioDeviceInfo>, BackendError> {
+    pw::init();
     let mainloop = Rc::new(
         MainLoopBox::new(None)
             .map_err(|e| BackendError::DeviceUnavailable(format!("PipeWire MainLoop init: {e}")))?,
@@ -886,22 +850,8 @@ fn enumerate_pipewire_devices(
 // ============================================================================
 
 struct VirtualMicUserData {
-    mixer: Option<Box<AudioMixer>>,
-    mixer_return_prod: HeapProd<Box<AudioMixer>>,
-    mic_cons: HeapCons<f32>,
-    mon_prod: HeapProd<f32>,
-    watchdog: Arc<CallbackWatchdog>,
-    mic_scratch: Vec<f32>,
+    vmic_cons: HeapCons<f32>,
     vmic_scratch: Vec<f32>,
-    mon_scratch: Vec<f32>,
-}
-
-impl Drop for VirtualMicUserData {
-    fn drop(&mut self) {
-        if let Some(mixer) = self.mixer.take() {
-            let _ = self.mixer_return_prod.try_push(mixer);
-        }
-    }
 }
 
 struct MicCaptureUserData {
@@ -916,13 +866,28 @@ struct MicCaptureUserData {
 }
 
 struct MonitorOutUserData {
+    mixer: Option<Box<AudioMixer>>,
+    mixer_return_prod: HeapProd<Box<AudioMixer>>,
+    mic_cons: HeapCons<f32>,
+    vmic_prod: HeapProd<f32>,
+    watchdog: Arc<CallbackWatchdog>,
     rate: u32,
     channels: usize,
     resampler: MonitorOutputResampler,
     swap_cons: HeapCons<MonitorOutputResampler>,
     retire_prod: HeapProd<MonitorOutputResampler>,
-    mon_cons: HeapCons<f32>,
     trim_bits: Arc<AtomicU32>,
+    mic_scratch: Vec<f32>,
+    vmic_scratch: Vec<f32>,
+    mon_scratch: Vec<f32>,
+}
+
+impl Drop for MonitorOutUserData {
+    fn drop(&mut self) {
+        if let Some(mixer) = self.mixer.take() {
+            let _ = self.mixer_return_prod.try_push(mixer);
+        }
+    }
 }
 
 struct AppCaptureUserData {
@@ -1050,7 +1015,7 @@ fn build_active_streams<'c>(
     let (clipper_return_prod, mut clipper_return_cons) = HeapRb::<ClipperTap>::new(1).split();
 
     let (mic_prod, mic_cons) = HeapRb::<f32>::new(RINGBUF_FRAME_CAP * 2).split();
-    let (mon_prod, mon_cons) = HeapRb::<f32>::new(RINGBUF_FRAME_CAP * 2).split();
+    let (vmic_prod, vmic_cons) = HeapRb::<f32>::new(RINGBUF_FRAME_CAP * 2).split();
 
     let (mic_swap_prod, mic_swap_cons) = HeapRb::<BoundaryResampler>::new(4).split();
     let (mic_retire_prod, mic_retire_cons) = HeapRb::<BoundaryResampler>::new(4).split();
@@ -1079,11 +1044,8 @@ fn build_active_streams<'c>(
     } else {
         config.virtual_mic_name.as_str()
     };
-    let latency_frac = format!(
-        "{}/{}",
-        config.buffer_frames.clamp(64, 2048),
-        INTERNAL_SAMPLE_RATE_HZ
-    );
+    let latency_frac = "1024/48000";
+    let node_rate = "1/48000";
     let vmic_props = properties! {
         *pw::keys::MEDIA_TYPE => "Audio",
         *pw::keys::MEDIA_CLASS => "Audio/Source/Virtual",
@@ -1093,7 +1055,8 @@ fn build_active_streams<'c>(
         *pw::keys::NODE_VIRTUAL => "true",
         *pw::keys::NODE_ALWAYS_PROCESS => "true",
         *pw::keys::NODE_PAUSE_ON_IDLE => "false",
-        *pw::keys::NODE_LATENCY => latency_frac.as_str(),
+        *pw::keys::NODE_LATENCY => latency_frac,
+        *pw::keys::NODE_RATE => node_rate,
         *pw::keys::AUDIO_CHANNELS => "2",
         "audio.rate" => "48000",
     };
@@ -1110,85 +1073,96 @@ fn build_active_streams<'c>(
     };
 
     let vmic_user_data = VirtualMicUserData {
-        mixer: recover_mixer.take(),
-        mixer_return_prod,
-        mic_cons,
-        mon_prod,
-        watchdog: Arc::clone(watchdog),
-        mic_scratch: vec![0.0_f32; MAX_CALLBACK_FRAMES * 2],
+        vmic_cons,
         vmic_scratch: vec![0.0_f32; MAX_CALLBACK_FRAMES * 2],
-        mon_scratch: vec![0.0_f32; MAX_CALLBACK_FRAMES * 2],
     };
 
     let vmic_listener = match vmic_stream
         .add_local_listener_with_user_data(vmic_user_data)
+        .state_changed(|_, _, old, new| {
+            eprintln!("[klipdeck-audio] virtual mic stream state: {old:?} -> {new:?}");
+        })
         .process(|stream, data| {
             // Strictly zero locks, zero allocs, zero logging, zero panics.
-            data.watchdog.record_heartbeat();
-
             let Some(mut pw_buf) = stream.dequeue_buffer() else {
                 return;
             };
+            let requested_frames = pw_buf.requested() as usize;
+            let stride = std::mem::size_of::<f32>() * usize::from(INTERNAL_CHANNELS);
             let Some(pw_data) = pw_buf.datas_mut().first_mut() else {
+                drop(pw_buf);
                 return;
             };
-            let stride = std::mem::size_of::<f32>() * usize::from(INTERNAL_CHANNELS);
             let Some(out_bytes) = pw_data.data() else {
                 let chunk = pw_data.chunk_mut();
                 *chunk.offset_mut() = 0;
                 *chunk.stride_mut() = stride as i32;
                 *chunk.size_mut() = 0;
+                drop(pw_buf);
                 return;
             };
 
-            let n_frames = (out_bytes.len() / stride).min(MAX_CALLBACK_FRAMES);
+            out_bytes.fill(0);
+            let max_buf_frames = (out_bytes.len() / stride).min(MAX_CALLBACK_FRAMES);
+            let n_frames = if requested_frames > 0 {
+                requested_frames.min(max_buf_frames)
+            } else {
+                max_buf_frames
+            };
             let n_samples = n_frames * 2;
             if n_samples == 0 {
+                let chunk = pw_data.chunk_mut();
+                *chunk.offset_mut() = 0;
+                *chunk.stride_mut() = stride as i32;
+                *chunk.size_mut() = 0;
+                drop(pw_buf);
                 return;
             }
 
-            let (Some(mic_in), Some(vmic_out), Some(mon_out)) = (
-                data.mic_scratch.get_mut(..n_samples),
-                data.vmic_scratch.get_mut(..n_samples),
-                data.mon_scratch.get_mut(..n_samples),
-            ) else {
+            let Some(vmic_out) = data.vmic_scratch.get_mut(..n_samples) else {
+                let chunk = pw_data.chunk_mut();
+                *chunk.offset_mut() = 0;
+                *chunk.stride_mut() = stride as i32;
+                *chunk.size_mut() = 0;
+                drop(pw_buf);
                 return;
             };
 
-            // Keep mic input ring buffer tightly bounded (~10 ms margin) to prevent drift latency.
+            // Keep virtual mic ring buffer tightly bounded (~10 ms margin) when consumers connect.
             let max_backlog = n_samples + (2048 * 2);
-            let occ = data.mic_cons.occupied_len();
+            let occ = data.vmic_cons.occupied_len();
             if occ > max_backlog {
                 let target_keep = n_samples + (512 * 2);
                 let skip_count = occ.saturating_sub(target_keep);
                 let aligned_skip = skip_count - (skip_count % 2);
-                data.mic_cons.skip(aligned_skip);
+                data.vmic_cons.skip(aligned_skip);
             }
 
-            let popped = data.mic_cons.pop_slice(mic_in);
+            let even_avail = data.vmic_cons.occupied_len() & !1;
+            let pop_count = even_avail.min(n_samples);
+            let popped = if pop_count > 0 {
+                data.vmic_cons.pop_slice(&mut vmic_out[..pop_count])
+            } else {
+                0
+            };
             if popped < n_samples {
-                if let Some(tail) = mic_in.get_mut(popped..) {
+                if let Some(tail) = vmic_out.get_mut(popped..) {
                     tail.fill(0.0);
                 }
             }
 
-            if let Some(mixer) = data.mixer.as_mut() {
-                mixer.process_block(mic_in, vmic_out, mon_out);
-            } else {
-                vmic_out.fill(0.0);
-                mon_out.fill(0.0);
-            }
-
-            let _ = data.mon_prod.push_slice(mon_out);
-
-            for (dst_chunk, &sample) in out_bytes.chunks_exact_mut(4).zip(vmic_out.iter()) {
-                dst_chunk.copy_from_slice(&sample.to_le_bytes());
+            if let Some(out_slice) = out_bytes.get_mut(..n_frames * stride) {
+                for (dst_chunk, &sample) in out_slice.chunks_exact_mut(4).zip(vmic_out.iter()) {
+                    let clean = if sample.is_finite() { sample } else { 0.0 };
+                    dst_chunk.copy_from_slice(&clean.to_le_bytes());
+                }
             }
 
             let chunk = pw_data.chunk_mut();
             *chunk.offset_mut() = 0;
             *chunk.stride_mut() = stride as i32;
             *chunk.size_mut() = (stride * n_frames) as u32;
+            drop(pw_buf);
         })
         .register()
     {
@@ -1196,7 +1170,7 @@ fn build_active_streams<'c>(
         Err(e) => {
             return Err((
                 BackendError::StreamError(format!("virtual mic listener registration: {e}")),
-                mixer_return_cons.try_pop(),
+                mixer_return_cons.try_pop().or_else(|| recover_mixer.take()),
                 recover_clipper.take(),
             ));
         }
@@ -1211,7 +1185,11 @@ fn build_active_streams<'c>(
         Err(err) => {
             drop(vmic_listener);
             drop(vmic_stream);
-            return Err((err, mixer_return_cons.try_pop(), recover_clipper.take()));
+            return Err((
+                err,
+                mixer_return_cons.try_pop().or_else(|| recover_mixer.take()),
+                recover_clipper.take(),
+            ));
         }
     };
     let Some(vmic_pod) = Pod::from_bytes(&vmic_pod_bytes) else {
@@ -1219,7 +1197,7 @@ fn build_active_streams<'c>(
         drop(vmic_stream);
         return Err((
             BackendError::StreamError("invalid virtual mic SPA pod".to_string()),
-            mixer_return_cons.try_pop(),
+            mixer_return_cons.try_pop().or_else(|| recover_mixer.take()),
             recover_clipper.take(),
         ));
     };
@@ -1234,7 +1212,7 @@ fn build_active_streams<'c>(
         drop(vmic_stream);
         return Err((
             BackendError::StreamError(format!("virtual mic connect failed: {e}")),
-            mixer_return_cons.try_pop(),
+            mixer_return_cons.try_pop().or_else(|| recover_mixer.take()),
             recover_clipper.take(),
         ));
     }
@@ -1248,7 +1226,7 @@ fn build_active_streams<'c>(
         *pw::keys::MEDIA_ROLE => "Communication",
         *pw::keys::NODE_NAME => MIC_CAPTURE_NODE_NAME,
         *pw::keys::NODE_DESCRIPTION => "KlipDeck Physical Mic Capture",
-        *pw::keys::NODE_LATENCY => latency_frac.as_str(),
+        *pw::keys::NODE_LATENCY => latency_frac,
     };
     if let Some(ref input_id) = config.input_device_id {
         mic_props.insert("target.object", input_id.as_str());
@@ -1262,7 +1240,7 @@ fn build_active_streams<'c>(
             drop(vmic_stream);
             return Err((
                 BackendError::StreamError(format!("mic capture stream creation: {e}")),
-                mixer_return_cons.try_pop(),
+                mixer_return_cons.try_pop().or_else(|| recover_mixer.take()),
                 recover_clipper.take(),
             ));
         }
@@ -1279,7 +1257,11 @@ fn build_active_streams<'c>(
             let _ = vmic_stream.disconnect();
             drop(vmic_listener);
             drop(vmic_stream);
-            return Err((err, mixer_return_cons.try_pop(), recover_clipper.take()));
+            return Err((
+                err,
+                mixer_return_cons.try_pop().or_else(|| recover_mixer.take()),
+                recover_clipper.take(),
+            ));
         }
     };
 
@@ -1299,6 +1281,9 @@ fn build_active_streams<'c>(
 
     let mic_listener = match mic_stream
         .add_local_listener_with_user_data(mic_user_data)
+        .state_changed(|_, _, old, new| {
+            eprintln!("[klipdeck-audio] mic capture stream state: {old:?} -> {new:?}");
+        })
         .param_changed(move |_, data, id, param| {
             let Some(param) = param else {
                 return;
@@ -1398,7 +1383,7 @@ fn build_active_streams<'c>(
             drop(vmic_stream);
             return Err((
                 BackendError::StreamError(format!("mic capture listener registration: {e}")),
-                mixer_return_cons.try_pop(),
+                mixer_return_cons.try_pop().or_else(|| recover_mixer.take()),
                 recover_clipper.take(),
             ));
         }
@@ -1414,7 +1399,11 @@ fn build_active_streams<'c>(
             let _ = vmic_stream.disconnect();
             drop(vmic_listener);
             drop(vmic_stream);
-            return Err((err, mixer_return_cons.try_pop(), recover_clipper.take()));
+            return Err((
+                err,
+                mixer_return_cons.try_pop().or_else(|| recover_mixer.take()),
+                recover_clipper.take(),
+            ));
         }
     };
     let Some(mic_pod) = Pod::from_bytes(&mic_pod_bytes) else {
@@ -1425,7 +1414,7 @@ fn build_active_streams<'c>(
         drop(vmic_stream);
         return Err((
             BackendError::StreamError("invalid mic SPA pod".to_string()),
-            mixer_return_cons.try_pop(),
+            mixer_return_cons.try_pop().or_else(|| recover_mixer.take()),
             recover_clipper.take(),
         ));
     };
@@ -1443,13 +1432,13 @@ fn build_active_streams<'c>(
         drop(vmic_stream);
         return Err((
             BackendError::StreamError(format!("mic capture connect failed: {e}")),
-            mixer_return_cons.try_pop(),
+            mixer_return_cons.try_pop().or_else(|| recover_mixer.take()),
             recover_clipper.take(),
         ));
     }
 
     // ------------------------------------------------------------------------
-    // 3. Local Headphone Monitor Output Stream (Direction::Output)
+    // 3. Local Headphone Monitor Output Stream (Master DSP Clock, Direction::Output)
     // ------------------------------------------------------------------------
     let mut mon_props = properties! {
         *pw::keys::MEDIA_TYPE => "Audio",
@@ -1457,7 +1446,12 @@ fn build_active_streams<'c>(
         *pw::keys::MEDIA_ROLE => "Music",
         *pw::keys::NODE_NAME => MONITOR_OUT_NODE_NAME,
         *pw::keys::NODE_DESCRIPTION => "KlipDeck Monitor Out",
-        *pw::keys::NODE_LATENCY => latency_frac.as_str(),
+        *pw::keys::NODE_ALWAYS_PROCESS => "true",
+        *pw::keys::NODE_PAUSE_ON_IDLE => "false",
+        *pw::keys::NODE_LATENCY => latency_frac,
+        *pw::keys::NODE_RATE => node_rate,
+        *pw::keys::AUDIO_CHANNELS => "2",
+        "audio.rate" => "48000",
     };
     if let Some(ref output_id) = config.output_device_id {
         mon_props.insert("target.object", output_id.as_str());
@@ -1474,7 +1468,7 @@ fn build_active_streams<'c>(
             drop(vmic_stream);
             return Err((
                 BackendError::StreamError(format!("monitor stream creation: {e}")),
-                mixer_return_cons.try_pop(),
+                mixer_return_cons.try_pop().or_else(|| recover_mixer.take()),
                 recover_clipper.take(),
             ));
         }
@@ -1490,18 +1484,29 @@ fn build_active_streams<'c>(
                 let _ = vmic_stream.disconnect();
                 drop(vmic_listener);
                 drop(vmic_stream);
-                return Err((err, mixer_return_cons.try_pop(), recover_clipper.take()));
+                return Err((
+                    err,
+                    mixer_return_cons.try_pop().or_else(|| recover_mixer.take()),
+                    recover_clipper.take(),
+                ));
             }
         };
 
     let mon_user_data = MonitorOutUserData {
+        mixer: recover_mixer.take(),
+        mixer_return_prod,
+        mic_cons,
+        vmic_prod,
+        watchdog: Arc::clone(watchdog),
         rate: INTERNAL_SAMPLE_RATE_HZ,
         channels: usize::from(INTERNAL_CHANNELS),
         resampler: initial_mon_resampler,
         swap_cons: mon_swap_cons,
         retire_prod: mon_retire_prod,
-        mon_cons,
         trim_bits: Arc::clone(monitor_trim_bits),
+        mic_scratch: vec![0.0_f32; MAX_CALLBACK_FRAMES * 2],
+        vmic_scratch: vec![0.0_f32; MAX_CALLBACK_FRAMES * 2],
+        mon_scratch: vec![0.0_f32; MAX_CALLBACK_FRAMES * 2],
     };
 
     let mon_swap_prod_param = Rc::clone(&mon_swap_prod);
@@ -1509,6 +1514,12 @@ fn build_active_streams<'c>(
 
     let mon_listener = match mon_stream
         .add_local_listener_with_user_data(mon_user_data)
+        .state_changed(|_, data, old, new| {
+            eprintln!("[klipdeck-audio] monitor stream state: {old:?} -> {new:?}");
+            if matches!(new, pw::stream::StreamState::Streaming) {
+                data.watchdog.record_heartbeat();
+            }
+        })
         .param_changed(move |_, data, id, param| {
             let Some(param) = param else {
                 return;
@@ -1531,6 +1542,10 @@ fn build_active_streams<'c>(
             if new_rate != data.rate || new_channels != data.channels {
                 data.rate = new_rate;
                 data.channels = new_channels;
+                eprintln!(
+                    "[klipdeck-audio] monitor stream negotiated format: {} Hz, {} ch",
+                    new_rate, new_channels
+                );
                 if let Ok(new_resampler) = MonitorOutputResampler::new(new_rate, new_channels) {
                     if let Ok(mut prod) = mon_swap_prod_param.try_borrow_mut() {
                         let _ = prod.try_push(new_resampler);
@@ -1543,6 +1558,8 @@ fn build_active_streams<'c>(
         })
         .process(|stream, data| {
             // Strictly zero locks, zero allocs, zero logging, zero panics.
+            data.watchdog.record_heartbeat();
+
             while let Some(next_resampler) = data.swap_cons.try_pop() {
                 let old = std::mem::replace(&mut data.resampler, next_resampler);
                 let _ = data.retire_prod.try_push(old);
@@ -1551,32 +1568,154 @@ fn build_active_streams<'c>(
             let Some(mut pw_buf) = stream.dequeue_buffer() else {
                 return;
             };
+            let requested_frames = pw_buf.requested() as usize;
+            let dst_channels = data.channels.max(1);
+            let stride = std::mem::size_of::<f32>() * dst_channels;
             let Some(pw_data) = pw_buf.datas_mut().first_mut() else {
+                drop(pw_buf);
                 return;
             };
-            let dst_channels = data.resampler.dst_channels.max(1);
-            let stride = std::mem::size_of::<f32>() * dst_channels;
             let Some(out_bytes) = pw_data.data() else {
                 let chunk = pw_data.chunk_mut();
                 *chunk.offset_mut() = 0;
                 *chunk.stride_mut() = stride as i32;
                 *chunk.size_mut() = 0;
+                drop(pw_buf);
                 return;
             };
 
-            let max_frames = (out_bytes.len() / stride).min(MAX_CALLBACK_FRAMES);
+            out_bytes.fill(0);
+            let max_buf_frames = (out_bytes.len() / stride).min(MAX_CALLBACK_FRAMES);
+            let n_frames = if requested_frames > 0 {
+                requested_frames.min(max_buf_frames)
+            } else {
+                max_buf_frames
+            };
+            if n_frames == 0 {
+                let chunk = pw_data.chunk_mut();
+                *chunk.offset_mut() = 0;
+                *chunk.stride_mut() = stride as i32;
+                *chunk.size_mut() = 0;
+                drop(pw_buf);
+                return;
+            }
             let trim_gain = f32::from_bits(data.trim_bits.load(Ordering::Acquire));
-            let written_frames = data.resampler.fill_interleaved(
-                &mut data.mon_cons,
-                out_bytes,
-                max_frames,
-                trim_gain,
-            );
 
-            let chunk = pw_data.chunk_mut();
-            *chunk.offset_mut() = 0;
-            *chunk.stride_mut() = stride as i32;
-            *chunk.size_mut() = (stride * written_frames) as u32;
+            if data.rate == INTERNAL_SAMPLE_RATE_HZ && dst_channels == usize::from(INTERNAL_CHANNELS)
+            {
+                let n_samples = n_frames * 2;
+                let (Some(mic_in), Some(vmic_out), Some(mon_out)) = (
+                    data.mic_scratch.get_mut(..n_samples),
+                    data.vmic_scratch.get_mut(..n_samples),
+                    data.mon_scratch.get_mut(..n_samples),
+                ) else {
+                    let chunk = pw_data.chunk_mut();
+                    *chunk.offset_mut() = 0;
+                    *chunk.stride_mut() = stride as i32;
+                    *chunk.size_mut() = 0;
+                    drop(pw_buf);
+                    return;
+                };
+
+                let max_backlog = n_samples + (2048 * 2);
+                let occ = data.mic_cons.occupied_len();
+                if occ > max_backlog {
+                    let target_keep = n_samples + (512 * 2);
+                    let skip_count = occ.saturating_sub(target_keep);
+                    let aligned_skip = skip_count - (skip_count % 2);
+                    data.mic_cons.skip(aligned_skip);
+                }
+
+                let even_avail = data.mic_cons.occupied_len() & !1;
+                let pop_count = even_avail.min(n_samples);
+                let popped = if pop_count > 0 {
+                    data.mic_cons.pop_slice(&mut mic_in[..pop_count])
+                } else {
+                    0
+                };
+                if popped < n_samples {
+                    if let Some(tail) = mic_in.get_mut(popped..) {
+                        tail.fill(0.0);
+                    }
+                }
+
+                if let Some(mixer) = data.mixer.as_mut() {
+                    mixer.process_block(mic_in, vmic_out, mon_out);
+                } else {
+                    vmic_out.fill(0.0);
+                    mon_out.fill(0.0);
+                }
+
+                let even_vacant = data.vmic_prod.vacant_len() & !1;
+                let vmic_push = even_vacant.min(vmic_out.len());
+                if vmic_push > 0 {
+                    let _ = data.vmic_prod.push_slice(&vmic_out[..vmic_push]);
+                }
+
+                if let Some(out_slice) = out_bytes.get_mut(..n_frames * stride) {
+                    for (dst_chunk, &sample) in out_slice.chunks_exact_mut(4).zip(mon_out.iter()) {
+                        let scaled = sample * trim_gain;
+                        let clean = if scaled.is_finite() { scaled } else { 0.0 };
+                        dst_chunk.copy_from_slice(&clean.to_le_bytes());
+                    }
+                }
+
+                let chunk = pw_data.chunk_mut();
+                *chunk.offset_mut() = 0;
+                *chunk.stride_mut() = stride as i32;
+                *chunk.size_mut() = (stride * n_frames) as u32;
+                drop(pw_buf);
+            } else {
+                let mut guard = 0usize;
+                while data.resampler.staged_frames() < n_frames && guard < 32 {
+                    guard += 1;
+                    let in_req = data.resampler.input_frames_next().min(MAX_CALLBACK_FRAMES);
+                    if in_req == 0 {
+                        break;
+                    }
+                    let req_samples = in_req * 2;
+                    let (Some(mic_in), Some(vmic_out), Some(mon_out)) = (
+                        data.mic_scratch.get_mut(..req_samples),
+                        data.vmic_scratch.get_mut(..req_samples),
+                        data.mon_scratch.get_mut(..req_samples),
+                    ) else {
+                        break;
+                    };
+                    let even_avail = data.mic_cons.occupied_len() & !1;
+                    let pop_count = even_avail.min(req_samples);
+                    let popped = if pop_count > 0 {
+                        data.mic_cons.pop_slice(&mut mic_in[..pop_count])
+                    } else {
+                        0
+                    };
+                    if popped < req_samples {
+                        if let Some(tail) = mic_in.get_mut(popped..) {
+                            tail.fill(0.0);
+                        }
+                    }
+                    if let Some(mixer) = data.mixer.as_mut() {
+                        mixer.process_block(mic_in, vmic_out, mon_out);
+                    } else {
+                        vmic_out.fill(0.0);
+                        mon_out.fill(0.0);
+                    }
+                    let even_vacant = data.vmic_prod.vacant_len() & !1;
+                    let vmic_push = even_vacant.min(vmic_out.len());
+                    if vmic_push > 0 {
+                        let _ = data.vmic_prod.push_slice(&vmic_out[..vmic_push]);
+                    }
+                    if !data.resampler.push_48k_chunk(mon_out) {
+                        break;
+                    }
+                }
+
+                let written_frames = data.resampler.drain_to_bytes(out_bytes, n_frames, trim_gain);
+                let chunk = pw_data.chunk_mut();
+                *chunk.offset_mut() = 0;
+                *chunk.stride_mut() = stride as i32;
+                *chunk.size_mut() = (stride * written_frames) as u32;
+                drop(pw_buf);
+            }
         })
         .register()
     {
@@ -1590,7 +1729,7 @@ fn build_active_streams<'c>(
             drop(vmic_stream);
             return Err((
                 BackendError::StreamError(format!("monitor listener registration: {e}")),
-                mixer_return_cons.try_pop(),
+                mixer_return_cons.try_pop().or_else(|| recover_mixer.take()),
                 recover_clipper.take(),
             ));
         }
@@ -1611,7 +1750,11 @@ fn build_active_streams<'c>(
             let _ = vmic_stream.disconnect();
             drop(vmic_listener);
             drop(vmic_stream);
-            return Err((err, mixer_return_cons.try_pop(), recover_clipper.take()));
+            return Err((
+                err,
+                mixer_return_cons.try_pop().or_else(|| recover_mixer.take()),
+                recover_clipper.take(),
+            ));
         }
     };
     let Some(mon_pod) = Pod::from_bytes(&mon_pod_bytes) else {
@@ -1625,7 +1768,7 @@ fn build_active_streams<'c>(
         drop(vmic_stream);
         return Err((
             BackendError::StreamError("invalid monitor SPA pod".to_string()),
-            mixer_return_cons.try_pop(),
+            mixer_return_cons.try_pop().or_else(|| recover_mixer.take()),
             recover_clipper.take(),
         ));
     };
@@ -1646,7 +1789,7 @@ fn build_active_streams<'c>(
         drop(vmic_stream);
         return Err((
             BackendError::StreamError(format!("monitor connect failed: {e}")),
-            mixer_return_cons.try_pop(),
+            mixer_return_cons.try_pop().or_else(|| recover_mixer.take()),
             recover_clipper.take(),
         ));
     }
@@ -1933,6 +2076,7 @@ fn run_pipewire_thread(
     mut pw_rx: pw_channel::Receiver<PwControlMsg>,
     startup_tx: mpsc::SyncSender<Result<(), BackendError>>,
 ) -> IdleAudioResources {
+    pw::init();
     let mut startup_tx_opt = Some(startup_tx);
     let mut dummy_clock = DummySilentClock::new();
 
@@ -1984,6 +2128,7 @@ fn run_pipewire_thread(
         let core = match context.connect(None) {
             Ok(c) => c,
             Err(e) => {
+                eprintln!("[klipdeck-audio] PipeWire daemon connection failed: {e}");
                 if let Some(tx) = startup_tx_opt.take() {
                     let _ = tx.send(Err(BackendError::DeviceUnavailable(format!(
                         "PipeWire daemon unavailable: {e}"
@@ -2027,12 +2172,22 @@ fn run_pipewire_thread(
                 &monitor_trim_bits,
             ) {
                 Ok(streams) => {
+                    watchdog.record_heartbeat();
+                    eprintln!(
+                        "[klipdeck-audio] PipeWire active: monitor='{MONITOR_OUT_NODE_NAME}' (AUTOCONNECT 48kHz F32LE FL/FR), vmic='{}'",
+                        if config.virtual_mic_name.trim().is_empty() {
+                            VMIC_NODE_NAME_FALLBACK
+                        } else {
+                            config.virtual_mic_name.as_str()
+                        }
+                    );
                     if let Some(tx) = startup_tx_opt.take() {
                         let _ = tx.send(Ok(()));
                     }
                     Some(streams)
                 }
                 Err((err, returned_mixer, returned_clipper)) => {
+                    eprintln!("[klipdeck-audio] PipeWire stream build failed: {err}");
                     resources.mixer = returned_mixer;
                     resources.clipper_tap = returned_clipper;
                     if let Some(tx) = startup_tx_opt.take() {
@@ -2075,7 +2230,8 @@ fn run_pipewire_thread(
                 })
                 .error({
                     let core_failed = Rc::clone(&core_failed);
-                    move |id, _seq, _res, _msg| {
+                    move |id, _seq, res, msg| {
+                        eprintln!("[klipdeck-audio] PipeWire core error (id={id}, res={res}): {msg}");
                         if id == PW_ID_CORE {
                             core_failed.set(true);
                         }
@@ -2160,10 +2316,13 @@ fn run_pipewire_thread(
 
                 match status {
                     WatchdogStatus::Active => {
-                        rebind_deadline = None;
+                        if rebind_deadline.take().is_some() {
+                            eprintln!("[klipdeck-audio] PipeWire callback heartbeat active (Watchdog=Active)");
+                        }
                     }
                     WatchdogStatus::FallbackDummyClock => {
                         if let Some(stale) = active_streams.take() {
+                            eprintln!("[klipdeck-audio] PipeWire callback stalled >500ms; switching to DummySilentClock fallback");
                             let (m, c) = stale.teardown();
                             fallback_mixer = m;
                             fallback_clipper = c;

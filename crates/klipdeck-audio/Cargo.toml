@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 klipdeck-core = { path = "../klipdeck-core" }
 hound = "3.5.1"
-symphonia = "0.6.1"
+symphonia = { version = "0.6.1", features = ["all"] }
 rubato = "5.0.1"
 ebur128 = "0.1.11"
 nnnoiseless = "0.5.2"
@@ -16,7 +16,7 @@ thiserror = "2"
 tracing = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-pipewire = "0.10.1"
+pipewire = { version = "0.10.1", features = ["v0_3_49"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 wasapi = "0.21.0"

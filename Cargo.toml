@@ -11,3 +11,19 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+
+# Keep real-time DSP & audio decoding fast during `pnpm tauri dev`
+[profile.dev.package.klipdeck-audio]
+opt-level = 3
+
+[profile.dev.package.nnnoiseless]
+opt-level = 3
+
+[profile.dev.package.rubato]
+opt-level = 3
+
+[profile.dev.package.ebur128]
+opt-level = 3
+
+[profile.dev.package.symphonia-core]
+opt-level = 3

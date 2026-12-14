@@ -1,22 +1,14 @@
-import type { ViewPreviewState } from '@klipdeck/shared-ui';
-import { INITIAL_BUS_FADERS, INITIAL_BUS_METERS, DECK_PROFILES } from './mocks/deckFixtures';
 import { DeckStudio } from './views/DeckStudio';
+import type { PreviewMode } from './types/ipc';
 
-function readPreviewState(): ViewPreviewState {
+function readPreviewMode(): PreviewMode | null {
   const param = new URLSearchParams(window.location.search).get('preview');
-  if (param === 'loading' || param === 'empty' || param === 'error') {
+  if (param === 'loading' || param === 'empty' || param === 'error' || param === 'demo') {
     return param;
   }
-  return 'default';
+  return null;
 }
 
 export function App() {
-  return (
-    <DeckStudio
-      profiles={DECK_PROFILES}
-      initialFaders={INITIAL_BUS_FADERS}
-      initialMeters={INITIAL_BUS_METERS}
-      initialPreviewState={readPreviewState()}
-    />
-  );
+  return <DeckStudio previewMode={readPreviewMode()} />;
 }

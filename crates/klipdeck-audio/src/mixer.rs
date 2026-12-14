@@ -62,12 +62,17 @@ pub fn hash_id(id: &str) -> u64 {
 }
 
 #[inline]
-fn brickwall_limit(sample: f32) -> f32 {
-    if !sample.is_finite() {
-        0.0
+fn sanitize_sample(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample
     } else {
-        sample.clamp(-BRICKWALL_CEILING_LINEAR, BRICKWALL_CEILING_LINEAR)
+        0.0
     }
+}
+
+#[inline]
+fn brickwall_limit(sample: f32) -> f32 {
+    sanitize_sample(sample).clamp(-BRICKWALL_CEILING_LINEAR, BRICKWALL_CEILING_LINEAR)
 }
 
 pub struct TriggerVoicePayload {
@@ -245,7 +250,9 @@ impl VoiceSlot {
             self.total_frames_played += 1;
             (l, r)
         } else if let Some(tail) = self.tail_consumer.as_mut() {
-            if let (Some(l), Some(r)) = (tail.try_pop(), tail.try_pop()) {
+            if tail.occupied_len() >= 2 {
+                let l = tail.try_pop().unwrap_or(0.0);
+                let r = tail.try_pop().unwrap_or(0.0);
                 self.total_frames_played += 1;
                 (l, r)
             } else if self.mode == PlayMode::Loop {
@@ -301,7 +308,7 @@ impl VoiceSlot {
             1.0
         };
 
-        Some((l * g * fade, r * g * fade))
+        Some((sanitize_sample(l * g * fade), sanitize_sample(r * g * fade)))
     }
 }
 
@@ -611,9 +618,13 @@ impl AudioMixer {
             }
 
             for f in 0..chunk_frames {
-                let raw_mic = self.mic_mono_out.get(f).copied().unwrap_or(0.0);
+                let raw_mic = sanitize_sample(self.mic_mono_out.get(f).copied().unwrap_or(0.0));
                 let mic_g = self.mic_gain.next_sample();
-                let mic_s = if self.mic_muted { 0.0 } else { raw_mic * mic_g };
+                let mic_s = if self.mic_muted {
+                    0.0
+                } else {
+                    sanitize_sample(raw_mic * mic_g)
+                };
                 mic_peak = mic_peak.max(mic_s.abs());
 
                 // Speech Envelope Detector -> Sidechain Auto-Ducking (-10 dB).
@@ -679,16 +690,16 @@ impl AudioMixer {
                     amb_l = 0.0;
                     amb_r = 0.0;
                 } else {
-                    amb_l *= amb_g * duck_g;
-                    amb_r *= amb_g * duck_g;
+                    amb_l = sanitize_sample(amb_l * amb_g * duck_g);
+                    amb_r = sanitize_sample(amb_r * amb_g * duck_g);
                 }
 
                 if self.sfx_muted {
                     sfx_l = 0.0;
                     sfx_r = 0.0;
                 } else {
-                    sfx_l *= sfx_g;
-                    sfx_r *= sfx_g;
+                    sfx_l = sanitize_sample(sfx_l * sfx_g);
+                    sfx_r = sanitize_sample(sfx_r * sfx_g);
                 }
 
                 amb_peak_l = amb_peak_l.max(amb_l.abs());

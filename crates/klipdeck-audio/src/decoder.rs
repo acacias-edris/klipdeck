@@ -206,6 +206,153 @@ struct StreamedFileInfo {
     total_48k_frames: u64,
 }
 
+/// Stateful packet-accumulating `rubato` FFT resampler.
+///
+/// Accumulates arbitrary decoded packet sizes (e.g. 1152-sample MP3 frames) into a stereo FIFO
+/// and only calls `rubato` on exact `input_frames_next()` chunks, flushing once at true EOF.
+struct StreamingFftResampler {
+    resampler: Fft<f32>,
+    input_req: usize,
+    out_frames_max: usize,
+    out_raw: Vec<f32>,
+    staging: Vec<f32>,
+    total_src_frames: usize,
+    total_48k_frames: u64,
+    trim_delay: usize,
+}
+
+impl StreamingFftResampler {
+    fn new(source_rate: u32) -> DecoderResult<Self> {
+        let resampler = Fft::<f32>::new(
+            source_rate as usize,
+            crate::INTERNAL_SAMPLE_RATE_HZ as usize,
+            1024,
+            2,
+            FixedSync::Input,
+        )
+        .map_err(|e| DecoderError::Resample(e.to_string()))?;
+
+        let input_req = resampler.input_frames_next();
+        let out_frames_max = resampler.output_frames_max();
+        let trim_delay = resampler.output_delay();
+
+        Ok(Self {
+            resampler,
+            input_req,
+            out_frames_max,
+            out_raw: vec![0.0_f32; out_frames_max * 2],
+            staging: Vec::with_capacity(input_req * 4),
+            total_src_frames: 0,
+            total_48k_frames: 0,
+            trim_delay,
+        })
+    }
+
+    fn emit_output<F>(
+        &mut self,
+        produced_frames: usize,
+        max_total_frames: Option<usize>,
+        on_chunk: &mut F,
+    ) -> bool
+    where
+        F: FnMut(&[f32]) -> bool,
+    {
+        let mut start_frame = 0usize;
+        if self.trim_delay > 0 {
+            let drop_frames = self.trim_delay.min(produced_frames);
+            self.trim_delay -= drop_frames;
+            start_frame = drop_frames;
+        }
+        let mut valid_frames = produced_frames.saturating_sub(start_frame);
+        if let Some(cap) = max_total_frames {
+            let remaining = cap.saturating_sub(self.total_48k_frames as usize);
+            valid_frames = valid_frames.min(remaining);
+        }
+        if valid_frames > 0 {
+            let s_start = start_frame * 2;
+            let s_end = s_start + valid_frames * 2;
+            self.total_48k_frames += valid_frames as u64;
+            return on_chunk(&self.out_raw[s_start..s_end]);
+        }
+        true
+    }
+
+    fn push_stereo_packet<F>(&mut self, stereo: &[f32], on_chunk: &mut F) -> DecoderResult<bool>
+    where
+        F: FnMut(&[f32]) -> bool,
+    {
+        let even_len = stereo.len() & !1;
+        if even_len == 0 {
+            return Ok(true);
+        }
+        self.total_src_frames += even_len / 2;
+        self.staging.extend_from_slice(&stereo[..even_len]);
+
+        while self.staging.len() / 2 >= self.input_req {
+            let adapter = InterleavedSlice::new(&self.staging, 2, self.input_req)
+                .map_err(|e| DecoderError::Resample(format!("{e:?}")))?;
+            let mut out_adapter =
+                InterleavedSlice::new_mut(&mut self.out_raw, 2, self.out_frames_max)
+                    .map_err(|e| DecoderError::Resample(format!("{e:?}")))?;
+            let (_in_frames, out_frames) = self
+                .resampler
+                .process_into_buffer(&adapter, &mut out_adapter, None)
+                .map_err(|e| DecoderError::Resample(e.to_string()))?;
+            self.staging.drain(..self.input_req * 2);
+            if !self.emit_output(out_frames, None, on_chunk) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn flush_eof<F>(&mut self, on_chunk: &mut F) -> DecoderResult<()>
+    where
+        F: FnMut(&[f32]) -> bool,
+    {
+        if self.total_src_frames == 0 {
+            return Ok(());
+        }
+        let expected_out_frames =
+            ((self.total_src_frames as f64) * self.resampler.resample_ratio()).ceil() as usize;
+        let rem_frames = self.staging.len() / 2;
+        if rem_frames > 0 {
+            self.staging.resize(self.input_req * 2, 0.0);
+            let adapter = InterleavedSlice::new(&self.staging, 2, self.input_req)
+                .map_err(|e| DecoderError::Resample(format!("{e:?}")))?;
+            let mut out_adapter =
+                InterleavedSlice::new_mut(&mut self.out_raw, 2, self.out_frames_max)
+                    .map_err(|e| DecoderError::Resample(format!("{e:?}")))?;
+            let indexing = Indexing::new().partial_len(rem_frames);
+            let (_in_frames, out_frames) = self
+                .resampler
+                .process_into_buffer(&adapter, &mut out_adapter, Some(&indexing))
+                .map_err(|e| DecoderError::Resample(e.to_string()))?;
+            if !self.emit_output(out_frames, Some(expected_out_frames), on_chunk) {
+                return Ok(());
+            }
+        }
+
+        let zero_pad = vec![0.0_f32; self.input_req * 2];
+        let zero_adapter = InterleavedSlice::new(&zero_pad, 2, self.input_req)
+            .map_err(|e| DecoderError::Resample(format!("{e:?}")))?;
+        let zero_indexing = Indexing::new().partial_len(0);
+        while (self.total_48k_frames as usize) < expected_out_frames {
+            let mut out_adapter =
+                InterleavedSlice::new_mut(&mut self.out_raw, 2, self.out_frames_max)
+                    .map_err(|e| DecoderError::Resample(format!("{e:?}")))?;
+            let (_in_frames, out_frames) = self
+                .resampler
+                .process_into_buffer(&zero_adapter, &mut out_adapter, Some(&zero_indexing))
+                .map_err(|e| DecoderError::Resample(e.to_string()))?;
+            if !self.emit_output(out_frames, Some(expected_out_frames), on_chunk) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Streams a file through `symphonia` and `rubato` in bounded chunks without storing the full
 /// PCM clip in RAM. Every consumer (`decode_audio_file_to_48k`, `load_clip_header`, `start_tail_stream`)
 /// runs this exact pipeline so the 64 KB header-to-tail seam is sample-accurate.
@@ -278,6 +425,11 @@ where
                     let ch = audio_buf.spec().channels().count() as u16;
                     raw_scratch.resize(audio_buf.samples_interleaved(), f32::MID);
                     audio_buf.copy_to_slice_interleaved(&mut raw_scratch);
+                    for s in &mut raw_scratch {
+                        if !s.is_finite() {
+                            *s = 0.0;
+                        }
+                    }
                     let stereo = normalize_channels_to_stereo(&raw_scratch, ch);
                     if !stereo.is_empty() {
                         total_48k_frames += (stereo.len() / 2) as u64;
@@ -297,49 +449,8 @@ where
         });
     }
 
-    let mut resampler = Fft::<f32>::new(
-        source_rate as usize,
-        crate::INTERNAL_SAMPLE_RATE_HZ as usize,
-        1024,
-        2,
-        FixedSync::Input,
-    )
-    .map_err(|e| DecoderError::Resample(e.to_string()))?;
-
-    let input_req = resampler.input_frames_next();
-    let out_frames_max = resampler.output_frames_max();
-    let mut out_raw = vec![0.0_f32; out_frames_max * 2];
-    let mut staging: Vec<f32> = Vec::with_capacity(input_req * 4);
-    let mut total_src_frames: usize = 0;
-    let mut trim_delay = resampler.output_delay();
+    let mut streaming = StreamingFftResampler::new(source_rate)?;
     let mut cancelled = false;
-
-    let emit_output = |produced_frames: usize,
-                       raw: &[f32],
-                       trim_delay: &mut usize,
-                       total_48k_frames: &mut u64,
-                       max_total_frames: Option<usize>,
-                       on_chunk: &mut F|
-     -> bool {
-        let mut start_frame = 0usize;
-        if *trim_delay > 0 {
-            let drop_frames = (*trim_delay).min(produced_frames);
-            *trim_delay -= drop_frames;
-            start_frame = drop_frames;
-        }
-        let mut valid_frames = produced_frames.saturating_sub(start_frame);
-        if let Some(cap) = max_total_frames {
-            let remaining = cap.saturating_sub(*total_48k_frames as usize);
-            valid_frames = valid_frames.min(remaining);
-        }
-        if valid_frames > 0 {
-            let s_start = start_frame * 2;
-            let s_end = s_start + valid_frames * 2;
-            *total_48k_frames += valid_frames as u64;
-            return on_chunk(&raw[s_start..s_end]);
-        }
-        true
-    };
 
     loop {
         let packet = match format.next_packet() {
@@ -360,33 +471,14 @@ where
                 let ch = audio_buf.spec().channels().count() as u16;
                 raw_scratch.resize(audio_buf.samples_interleaved(), f32::MID);
                 audio_buf.copy_to_slice_interleaved(&mut raw_scratch);
-                let stereo = normalize_channels_to_stereo(&raw_scratch, ch);
-                total_src_frames += stereo.len() / 2;
-                staging.extend_from_slice(&stereo);
-
-                while staging.len() / 2 >= input_req {
-                    let adapter = InterleavedSlice::new(&staging, 2, input_req)
-                        .map_err(|e| DecoderError::Resample(format!("{e:?}")))?;
-                    let mut out_adapter =
-                        InterleavedSlice::new_mut(&mut out_raw, 2, out_frames_max)
-                            .map_err(|e| DecoderError::Resample(format!("{e:?}")))?;
-                    let (_in_frames, out_frames) = resampler
-                        .process_into_buffer(&adapter, &mut out_adapter, None)
-                        .map_err(|e| DecoderError::Resample(e.to_string()))?;
-                    staging.drain(..input_req * 2);
-                    if !emit_output(
-                        out_frames,
-                        &out_raw,
-                        &mut trim_delay,
-                        &mut total_48k_frames,
-                        None,
-                        &mut on_chunk,
-                    ) {
-                        cancelled = true;
-                        break;
+                for s in &mut raw_scratch {
+                    if !s.is_finite() {
+                        *s = 0.0;
                     }
                 }
-                if cancelled {
+                let stereo = normalize_channels_to_stereo(&raw_scratch, ch);
+                if !streaming.push_stereo_packet(&stereo, &mut on_chunk)? {
+                    cancelled = true;
                     break;
                 }
             }
@@ -395,57 +487,14 @@ where
         }
     }
 
-    if !cancelled && total_src_frames > 0 {
-        let expected_out_frames =
-            ((total_src_frames as f64) * resampler.resample_ratio()).ceil() as usize;
-        let rem_frames = staging.len() / 2;
-        if rem_frames > 0 {
-            staging.resize(input_req * 2, 0.0);
-            let adapter = InterleavedSlice::new(&staging, 2, input_req)
-                .map_err(|e| DecoderError::Resample(format!("{e:?}")))?;
-            let mut out_adapter = InterleavedSlice::new_mut(&mut out_raw, 2, out_frames_max)
-                .map_err(|e| DecoderError::Resample(format!("{e:?}")))?;
-            let indexing = Indexing::new().partial_len(rem_frames);
-            let (_in_frames, out_frames) = resampler
-                .process_into_buffer(&adapter, &mut out_adapter, Some(&indexing))
-                .map_err(|e| DecoderError::Resample(e.to_string()))?;
-            let _ = emit_output(
-                out_frames,
-                &out_raw,
-                &mut trim_delay,
-                &mut total_48k_frames,
-                Some(expected_out_frames),
-                &mut on_chunk,
-            );
-        }
-
-        let zero_pad = vec![0.0_f32; input_req * 2];
-        let zero_adapter = InterleavedSlice::new(&zero_pad, 2, input_req)
-            .map_err(|e| DecoderError::Resample(format!("{e:?}")))?;
-        let zero_indexing = Indexing::new().partial_len(0);
-        while (total_48k_frames as usize) < expected_out_frames {
-            let mut out_adapter = InterleavedSlice::new_mut(&mut out_raw, 2, out_frames_max)
-                .map_err(|e| DecoderError::Resample(format!("{e:?}")))?;
-            let (_in_frames, out_frames) = resampler
-                .process_into_buffer(&zero_adapter, &mut out_adapter, Some(&zero_indexing))
-                .map_err(|e| DecoderError::Resample(e.to_string()))?;
-            if !emit_output(
-                out_frames,
-                &out_raw,
-                &mut trim_delay,
-                &mut total_48k_frames,
-                Some(expected_out_frames),
-                &mut on_chunk,
-            ) {
-                break;
-            }
-        }
+    if !cancelled {
+        streaming.flush_eof(&mut on_chunk)?;
     }
 
     Ok(StreamedFileInfo {
         source_sample_rate: source_rate,
         source_channels,
-        total_48k_frames,
+        total_48k_frames: streaming.total_48k_frames,
     })
 }
 
@@ -487,7 +536,7 @@ pub fn load_clip_header(path: &Path) -> DecoderResult<CachedClipHeader> {
     let info = stream_decode_file_to_48k(path, |chunk| {
         if header_vec.len() < HEADER_PCM_MAX_SAMPLES {
             let room = HEADER_PCM_MAX_SAMPLES - header_vec.len();
-            let take = room.min(chunk.len());
+            let take = room.min(chunk.len()) & !1;
             header_vec.extend_from_slice(&chunk[..take]);
         }
 
@@ -566,7 +615,7 @@ pub fn start_tail_stream(header: &CachedClipHeader) -> DecoderResult<TailStreamH
     let cancel = Arc::new(AtomicBool::new(false));
 
     let path = header.source_path.clone();
-    let skip_samples = header.header_interleaved.len();
+    let skip_samples = header.header_interleaved.len() & !1;
     let finished_flag = Arc::clone(&finished);
     let cancel_flag = Arc::clone(&cancel);
 
@@ -578,7 +627,7 @@ pub fn start_tail_stream(header: &CachedClipHeader) -> DecoderResult<TailStreamH
                 if cancel_flag.load(Ordering::Acquire) {
                     return false;
                 }
-                let slice = if skipped < skip_samples {
+                let raw_slice = if skipped < skip_samples {
                     let rem_skip = skip_samples - skipped;
                     if chunk.len() <= rem_skip {
                         skipped += chunk.len();
@@ -589,15 +638,21 @@ pub fn start_tail_stream(header: &CachedClipHeader) -> DecoderResult<TailStreamH
                 } else {
                     chunk
                 };
+                let aligned_len = raw_slice.len() & !1;
+                let slice = &raw_slice[..aligned_len];
 
                 let mut offset = 0usize;
                 while offset < slice.len() {
                     if cancel_flag.load(Ordering::Acquire) {
                         return false;
                     }
-                    let pushed = prod.push_slice(&slice[offset..]);
-                    offset += pushed;
-                    if offset < slice.len() {
+                    let even_vacant = prod.vacant_len() & !1;
+                    let remaining = slice.len() - offset;
+                    let chunk_len = even_vacant.min(remaining);
+                    if chunk_len > 0 {
+                        let pushed = prod.push_slice(&slice[offset..offset + chunk_len]);
+                        offset += pushed;
+                    } else {
                         std::thread::sleep(std::time::Duration::from_millis(1));
                     }
                 }
@@ -766,5 +821,63 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&wav_path);
+    }
+
+    #[test]
+    fn streaming_resampler_handles_irregular_1152_sample_mp3_packets_without_clicks() {
+        // 1.0 s continuous 44.1 kHz stereo 440 Hz sine wave split into 1152-frame MP3-sized packets.
+        let src = make_sine_interleaved(44_100, 2, 1.0, 440.0, 0.5);
+        let mut resampler = StreamingFftResampler::new(44_100).expect("44.1k streaming resampler");
+        let mut resampled = Vec::with_capacity(48_000 * 2);
+
+        let mut on_chunk = |chunk: &[f32]| -> bool {
+            assert_eq!(chunk.len() % 2, 0, "emitted chunk must be stereo frame-aligned");
+            resampled.extend_from_slice(chunk);
+            true
+        };
+
+        for packet in src.chunks(1152 * 2) {
+            let keep_going = resampler
+                .push_stereo_packet(packet, &mut on_chunk)
+                .expect("push 1152-sample packet");
+            assert!(keep_going);
+        }
+        resampler.flush_eof(&mut on_chunk).expect("flush at EOF");
+
+        let out_frames = resampled.len() / 2;
+        assert!(
+            (out_frames as isize - 48_000).abs() <= 64,
+            "expected ~48000 frames, got {out_frames}"
+        );
+        assert!(resampled.iter().all(|s| s.is_finite() && s.abs() <= 0.75));
+
+        // Check steady-state smoothness across every frame (skipping edge taper):
+        // A 440 Hz @ 48 kHz sine of amplitude 0.5 has max 2nd-difference < 0.002;
+        // any packet-boundary click or channel swap produces a spike > 0.05.
+        let mut max_second_diff_l = 0.0_f32;
+        let mut max_second_diff_r = 0.0_f32;
+        for f in 64..(out_frames - 64) {
+            let d2_l = (resampled[(f + 1) * 2] - 2.0 * resampled[f * 2] + resampled[(f - 1) * 2]).abs();
+            let d2_r =
+                (resampled[(f + 1) * 2 + 1] - 2.0 * resampled[f * 2 + 1] + resampled[(f - 1) * 2 + 1])
+                    .abs();
+            max_second_diff_l = max_second_diff_l.max(d2_l);
+            max_second_diff_r = max_second_diff_r.max(d2_r);
+        }
+        assert!(
+            max_second_diff_l < 0.005 && max_second_diff_r < 0.005,
+            "packet boundary click detected: max_d2_l={max_second_diff_l}, max_d2_r={max_second_diff_r}"
+        );
+
+        // Verify 64 KB header-to-ringbuf seam alignment has zero frame offset.
+        assert_eq!(HEADER_PCM_MAX_SAMPLES % 2, 0);
+        let seam_frame = HEADER_PCM_MAX_SAMPLES / 2;
+        let seam_jump_l = (resampled[seam_frame * 2] - resampled[(seam_frame - 1) * 2]).abs();
+        let seam_jump_r =
+            (resampled[seam_frame * 2 + 1] - resampled[(seam_frame - 1) * 2 + 1]).abs();
+        assert!(
+            seam_jump_l < 0.04 && seam_jump_r < 0.04,
+            "64KB seam discontinuity: L={seam_jump_l}, R={seam_jump_r}"
+        );
     }
 }

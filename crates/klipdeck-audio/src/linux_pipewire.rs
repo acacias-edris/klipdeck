@@ -1,12 +1,14 @@
 //! Linux PipeWire audio backend (Milestone 3).
 //!
 //! Runs `pipewire 0.10.1` (`MainLoopBox`, `ContextBox`, `pipewire::channel`) on a dedicated OS
-//! thread (`std::thread::spawn`, never Tokio). Registers a stereo `FL`/`FR` virtual microphone node
-//! (`media.class = Audio/Source/Virtual`, `Direction::Output`), decouples physical mic, local
-//! monitor, and optional target-app loopback streams at the I/O boundary via `rubato` asynchronous
-//! resampling into the locked 48 kHz `AudioMixer` graph, drives `SilentZeroDetector` and
-//! `CallbackWatchdog` (>500 ms stall -> dummy silent clock fallback + automatic hot-rebind), and
-//! guarantees zero orphaned PipeWire nodes on `Drop`.
+//! thread (`std::thread::spawn`, never Tokio). Registers a real PipeWire virtual microphone
+//! `adapter` node (`factory.name = support.null-audio-sink`, `node.name = klipdeck_virtual_mic`,
+//! `media.class = Audio/Source/Virtual`, `FL,FR`) fed by a playback stream (`Direction::Output`,
+//! `target.object = klipdeck_virtual_mic`, `node.dont-reconnect = true`), decouples physical mic,
+//! local monitor, and optional target-app loopback streams at the I/O boundary via `rubato`
+//! asynchronous resampling into the locked 48 kHz `AudioMixer` graph, drives `SilentZeroDetector`
+//! and `CallbackWatchdog` (>500 ms stall -> dummy silent clock fallback + automatic hot-rebind),
+//! and guarantees zero orphaned PipeWire nodes on `Drop`.
 
 use std::cell::{Cell, RefCell};
 use std::io::Cursor;
@@ -125,6 +127,8 @@ fn pop_mic_frames_bounded(mic_cons: &mut HeapCons<f32>, dst: &mut [f32]) {
 }
 
 const VMIC_NODE_NAME_FALLBACK: &str = "KlipDeck Virtual Mic";
+const VIRTUAL_MIC_NODE_NAME: &str = "klipdeck_virtual_mic";
+const VMIC_FEED_NODE_NAME: &str = "klipdeck-virtual-mic-feed";
 const MIC_CAPTURE_NODE_NAME: &str = "klipdeck-mic-capture";
 const MONITOR_OUT_NODE_NAME: &str = "klipdeck-monitor";
 const APP_CAPTURE_NODE_NAME: &str = "klipdeck-app-capture";
@@ -1021,7 +1025,30 @@ impl Drop for AppCaptureUserData {
     }
 }
 
+struct VmicNodeGuard<'c> {
+    core: &'c Core,
+    node: Option<pw::node::Node>,
+}
+
+impl<'c> VmicNodeGuard<'c> {
+    fn take(mut self) -> pw::node::Node {
+        match self.node.take() {
+            Some(node) => node,
+            None => unreachable!("VmicNodeGuard consumed once"),
+        }
+    }
+}
+
+impl Drop for VmicNodeGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(node) = self.node.take() {
+            let _ = self.core.destroy_object(node);
+        }
+    }
+}
+
 struct PersistentStreams<'c> {
+    vmic_node: Option<pw::node::Node>,
     vmic_listener: Option<StreamListener<VirtualMicUserData>>,
     vmic_stream: StreamBox<'c>,
     mic_listener: Option<StreamListener<MicCaptureUserData>>,
@@ -1043,7 +1070,7 @@ impl<'c> PersistentStreams<'c> {
         }
     }
 
-    fn teardown(mut self) -> Option<ClipperTap> {
+    fn teardown(mut self, core: &Core) -> Option<ClipperTap> {
         let _ = self.vmic_stream.set_active(false);
         let _ = self.vmic_stream.disconnect();
         let _ = self.mic_stream.set_active(false);
@@ -1062,6 +1089,12 @@ impl<'c> PersistentStreams<'c> {
         drop(self.app_stream.take());
         drop(self.mic_stream);
         drop(self.vmic_stream);
+
+        // Destroy the virtual mic adapter node AFTER disconnecting its feed stream so
+        // WirePlumber never attempts a fallback reconnect, leaving zero orphaned nodes.
+        if let Some(node) = self.vmic_node.take() {
+            let _ = core.destroy_object(node);
+        }
 
         self.clipper_return_cons.try_pop()
     }
@@ -1159,33 +1192,65 @@ fn build_persistent_streams<'c>(
     let mut recover_clipper = clipper_tap;
 
     // ------------------------------------------------------------------------
-    // 1. Virtual Mic Output Stream (Audio/Source/Virtual, Direction::Output, FL/FR)
-    //    Stays persistently registered across headphone/monitor hiccups.
+    // 1a. Real PipeWire Virtual Mic Adapter Node (`support.null-audio-sink`)
+    //     Provides PipeWire's adapter format-conversion layer so pipewire-pulse,
+    //     Linux Mint Sound Settings, Google Meet, Chrome, and Discord WebRTC can
+    //     select and open "KlipDeck Virtual Mic" reliably.
     // ------------------------------------------------------------------------
-    let vmic_name = if config.virtual_mic_name.trim().is_empty() {
+    let vmic_desc = if config.virtual_mic_name.trim().is_empty() {
         VMIC_NODE_NAME_FALLBACK
     } else {
         config.virtual_mic_name.as_str()
     };
+    let vmic_adapter_props = properties! {
+        *pw::keys::FACTORY_NAME => "support.null-audio-sink",
+        *pw::keys::NODE_NAME => VIRTUAL_MIC_NODE_NAME,
+        *pw::keys::NODE_DESCRIPTION => vmic_desc,
+        *pw::keys::MEDIA_CLASS => "Audio/Source/Virtual",
+        *pw::keys::AUDIO_CHANNELS => "2",
+        "audio.position" => "FL,FR",
+        "monitor.channel-volumes" => "true",
+        *pw::keys::OBJECT_LINGER => "false",
+    };
+
+    let vmic_node = match core.create_object::<pw::node::Node>("adapter", &vmic_adapter_props) {
+        Ok(node) => node,
+        Err(e) => {
+            return Err((
+                BackendError::StreamError(format!("virtual mic adapter creation: {e}")),
+                recover_clipper.take(),
+            ));
+        }
+    };
+    let vmic_node_guard = VmicNodeGuard {
+        core,
+        node: Some(vmic_node),
+    };
+    let _ = core.sync(0);
+
+    // ------------------------------------------------------------------------
+    // 1b. Virtual Mic Playback Feed Stream (Direction::Output -> klipdeck_virtual_mic)
+    //     "node.dont-reconnect = true" guarantees this feed NEVER falls back to
+    //     the user's speakers if the virtual mic adapter is destroyed.
+    // ------------------------------------------------------------------------
     let latency_frac = "1024/48000";
     let node_rate = "1/48000";
     let vmic_props = properties! {
         *pw::keys::MEDIA_TYPE => "Audio",
-        *pw::keys::MEDIA_CLASS => "Audio/Source/Virtual",
-        *pw::keys::MEDIA_ROLE => "Communication",
-        *pw::keys::NODE_NAME => vmic_name,
-        *pw::keys::NODE_DESCRIPTION => vmic_name,
-        *pw::keys::NODE_VIRTUAL => "true",
+        *pw::keys::MEDIA_CATEGORY => "Playback",
+        *pw::keys::MEDIA_ROLE => "Production",
+        *pw::keys::NODE_NAME => VMIC_FEED_NODE_NAME,
+        *pw::keys::NODE_DESCRIPTION => "KlipDeck Virtual Mic Feed",
+        "target.object" => VIRTUAL_MIC_NODE_NAME,
+        *pw::keys::NODE_DONT_RECONNECT => "true",
         *pw::keys::NODE_ALWAYS_PROCESS => "true",
         *pw::keys::NODE_PAUSE_ON_IDLE => "false",
         *pw::keys::NODE_GROUP => PIPEWIRE_NODE_GROUP,
         *pw::keys::NODE_LATENCY => latency_frac,
         *pw::keys::NODE_RATE => node_rate,
-        *pw::keys::AUDIO_CHANNELS => "2",
-        "audio.rate" => "48000",
     };
 
-    let vmic_stream = match StreamBox::new(core, vmic_name, vmic_props) {
+    let vmic_stream = match StreamBox::new(core, VMIC_FEED_NODE_NAME, vmic_props) {
         Ok(s) => s,
         Err(e) => {
             return Err((
@@ -1393,7 +1458,7 @@ fn build_persistent_streams<'c>(
     if let Err(e) = vmic_stream.connect(
         spa::utils::Direction::Output,
         None,
-        StreamFlags::MAP_BUFFERS | StreamFlags::RT_PROCESS,
+        StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS | StreamFlags::RT_PROCESS,
         &mut vmic_params,
     ) {
         drop(vmic_listener);
@@ -1853,6 +1918,7 @@ fn build_persistent_streams<'c>(
 
     Ok((
         PersistentStreams {
+            vmic_node: Some(vmic_node_guard.take()),
             vmic_listener: Some(vmic_listener),
             vmic_stream,
             mic_listener: Some(mic_listener),
@@ -2379,7 +2445,7 @@ fn run_pipewire_thread(
                 }
                 Err((err, ret_mixer, ret_mic, ret_vmic)) => {
                     eprintln!("[klipdeck-audio] PipeWire monitor stream failed: {err}");
-                    let c_ret = persistent_streams.teardown();
+                    let c_ret = persistent_streams.teardown(&core);
                     resources.mixer = ret_mixer;
                     resources.clipper_tap = c_ret;
                     drop(ret_mic);
@@ -2451,7 +2517,9 @@ fn run_pipewire_thread(
                             }
                             if let Some(props) = global.props {
                                 if let Some(node_name) = props.get(*pw::keys::NODE_NAME) {
-                                    if node_name == vmic_match_name
+                                    if node_name == VIRTUAL_MIC_NODE_NAME
+                                        || node_name == VMIC_FEED_NODE_NAME
+                                        || node_name == vmic_match_name
                                         || node_name == MIC_CAPTURE_NODE_NAME
                                         || node_name == MONITOR_OUT_NODE_NAME
                                         || node_name == APP_CAPTURE_NODE_NAME
@@ -2596,7 +2664,7 @@ fn run_pipewire_thread(
             } else {
                 None
             };
-            let c1 = persistent_streams.teardown();
+            let c1 = persistent_streams.teardown(&core);
             let final_mixer = m1.or_else(|| fallback_mixer.take());
             let final_clipper = c1;
 

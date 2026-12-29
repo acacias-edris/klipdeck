@@ -107,7 +107,7 @@ fn pipewire_backend_lifecycle_and_virtual_mic_node_smoke() {
             .expect("list_input_devices should succeed with running PipeWire daemon");
         let vmic = inputs
             .iter()
-            .find(|d| d.name == "KlipDeck Virtual Mic" || d.id == "KlipDeck Virtual Mic")
+            .find(|d| d.name == "KlipDeck Virtual Mic" || d.id == "klipdeck_virtual_mic")
             .expect("KlipDeck Virtual Mic node should be visible in PipeWire registry");
         assert!(vmic.is_virtual);
         assert_eq!(vmic.channels, INTERNAL_CHANNELS);
@@ -123,7 +123,7 @@ fn pipewire_backend_lifecycle_and_virtual_mic_node_smoke() {
         assert!(
             !after_inputs
                 .iter()
-                .any(|d| d.name == "KlipDeck Virtual Mic" || d.id == "KlipDeck Virtual Mic"),
+                .any(|d| d.name == "KlipDeck Virtual Mic" || d.id == "klipdeck_virtual_mic"),
             "virtual mic node must be completely removed on Drop"
         );
     } else {

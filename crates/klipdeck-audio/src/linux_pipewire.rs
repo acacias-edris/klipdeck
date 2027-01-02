@@ -25,6 +25,7 @@ use pw::core::{Core, PW_ID_CORE};
 use pw::loop_::Timeout;
 use pw::main_loop::MainLoopBox;
 use pw::properties::properties;
+use pw::proxy::ProxyT;
 use pw::registry::RegistryBox;
 use pw::spa;
 use pw::spa::param::format::{MediaSubtype, MediaType};
@@ -132,6 +133,336 @@ const VMIC_FEED_NODE_NAME: &str = "klipdeck-virtual-mic-feed";
 const MIC_CAPTURE_NODE_NAME: &str = "klipdeck-mic-capture";
 const MONITOR_OUT_NODE_NAME: &str = "klipdeck-monitor";
 const APP_CAPTURE_NODE_NAME: &str = "klipdeck-app-capture";
+const LINK_RETRY_INTERVAL_MS: u64 = 250;
+
+fn is_unsafe_mic_target(raw_id: &str, vmic_desc: &str) -> bool {
+    let trimmed = raw_id.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let desc_lower = vmic_desc.trim().to_ascii_lowercase();
+    trimmed == VIRTUAL_MIC_NODE_NAME
+        || trimmed == VMIC_FEED_NODE_NAME
+        || trimmed == MIC_CAPTURE_NODE_NAME
+        || trimmed == MONITOR_OUT_NODE_NAME
+        || trimmed == APP_CAPTURE_NODE_NAME
+        || lower.ends_with(".monitor")
+        || lower.contains("klipdeck_virtual_mic")
+        || lower.contains("klipdeck virtual mic")
+        || (!desc_lower.is_empty() && lower == desc_lower)
+}
+
+fn parse_metadata_default_node_name(raw_value: &str) -> Option<String> {
+    let trimmed = raw_value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(key_pos) = trimmed.find("\"name\"") {
+        let after_key = trimmed.get(key_pos + 6..)?;
+        let colon_pos = after_key.find(':')?;
+        let after_colon = after_key.get(colon_pos + 1..)?.trim_start();
+        if let Some(rest) = after_colon.strip_prefix('"') {
+            let mut out = String::new();
+            let mut chars = rest.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    if let Some(esc) = chars.next() {
+                        out.push(esc);
+                    }
+                } else if ch == '"' {
+                    break;
+                } else {
+                    out.push(ch);
+                }
+            }
+            let name = out.trim();
+            return if name.is_empty() {
+                None
+            } else {
+                Some(name.to_string())
+            };
+        }
+        return None;
+    }
+    if trimmed.starts_with('{') {
+        return None;
+    }
+    Some(trimmed.trim_matches('"').to_string()).filter(|s| !s.is_empty())
+}
+
+fn device_source_fallback_rank(id: &str, name: &str) -> i32 {
+    let id_lower = id.to_ascii_lowercase();
+    let name_lower = name.to_ascii_lowercase();
+    let mut score = 0i32;
+
+    if id_lower.contains(".usb-") || id_lower.starts_with("bluez_input.") {
+        score += 200;
+    } else if id_lower.starts_with("alsa_input.pci-") {
+        score -= 200;
+    }
+
+    if name_lower.contains("usb")
+        || name_lower.contains("headset")
+        || name_lower.contains("earpods")
+        || name_lower.contains("airpods")
+    {
+        score += 100;
+    } else if name_lower.contains("built-in") || name_lower.contains("internal") {
+        score -= 50;
+    }
+
+    score
+}
+
+fn select_real_physical_mic_target(
+    config: &AudioBackendConfig,
+    inputs: &[AudioDeviceInfo],
+) -> Option<(String, Option<AudioDeviceInfo>)> {
+    let vmic_desc = if config.virtual_mic_name.trim().is_empty() {
+        VMIC_NODE_NAME_FALLBACK
+    } else {
+        config.virtual_mic_name.as_str()
+    };
+
+    if let Some(ref requested) = config.input_device_id {
+        let req_trimmed = requested.trim();
+        if !req_trimmed.is_empty() {
+            if is_unsafe_mic_target(req_trimmed, vmic_desc) {
+                eprintln!(
+                    "[klipdeck-audio] ignoring unsafe mic target '{req_trimmed}' (virtual/monitor self-capture risk); selecting real hardware source"
+                );
+            } else {
+                let matched = inputs.iter().find(|d| d.id == req_trimmed).cloned();
+                return Some((req_trimmed.to_string(), matched));
+            }
+        }
+    }
+
+    // 1. Always respect the active PipeWire default source when it is a safe hardware mic.
+    if let Some(default_dev) = inputs.iter().find(|d| d.is_default) {
+        if !default_dev.is_virtual
+            && !is_unsafe_mic_target(&default_dev.id, vmic_desc)
+            && !is_unsafe_mic_target(&default_dev.name, vmic_desc)
+        {
+            return Some((default_dev.id.clone(), Some(default_dev.clone())));
+        }
+        eprintln!(
+            "[klipdeck-audio] active default source '{}' (id='{}') is virtual/monitor; falling back to best hardware source",
+            default_dev.name, default_dev.id
+        );
+    }
+
+    // 2. Fallback when default is klipdeck_virtual_mic or missing: prefer USB/headset sources
+    //    over internal PCI analog-stereo mics while preserving priority.session order on ties.
+    let candidate = inputs
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| {
+            !d.is_virtual
+                && !is_unsafe_mic_target(&d.id, vmic_desc)
+                && !is_unsafe_mic_target(&d.name, vmic_desc)
+        })
+        .max_by_key(|(idx, d)| {
+            (
+                device_source_fallback_rank(&d.id, &d.name),
+                std::cmp::Reverse(*idx),
+            )
+        })
+        .map(|(_, d)| d)?;
+    Some((candidate.id.clone(), Some(candidate.clone())))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VmicPortSlot {
+    FeedFl,
+    FeedFr,
+    VmicFl,
+    VmicFr,
+}
+
+#[derive(Default)]
+struct VmicLinkState {
+    feed_node_id: Option<u32>,
+    vmic_node_id: Option<u32>,
+    feed_port_fl: Option<u32>,
+    feed_port_fr: Option<u32>,
+    vmic_port_fl: Option<u32>,
+    vmic_port_fr: Option<u32>,
+    link_fl: Option<pw::link::Link>,
+    link_fr: Option<pw::link::Link>,
+    stale_links: Vec<pw::link::Link>,
+    next_retry: Option<Instant>,
+}
+
+fn classify_vmic_port(
+    feed_node_id: Option<u32>,
+    vmic_node_id: Option<u32>,
+    node_id: u32,
+    port_direction: Option<&str>,
+    port_name: Option<&str>,
+    audio_channel: Option<&str>,
+) -> Option<VmicPortSlot> {
+    if Some(node_id) == feed_node_id && port_direction == Some("out") {
+        if port_name == Some("output_FL") || audio_channel == Some("FL") {
+            return Some(VmicPortSlot::FeedFl);
+        }
+        if port_name == Some("output_FR") || audio_channel == Some("FR") {
+            return Some(VmicPortSlot::FeedFr);
+        }
+    } else if Some(node_id) == vmic_node_id && port_direction == Some("in") {
+        if port_name == Some("input_FL") || audio_channel == Some("FL") {
+            return Some(VmicPortSlot::VmicFl);
+        }
+        if port_name == Some("input_FR") || audio_channel == Some("FR") {
+            return Some(VmicPortSlot::VmicFr);
+        }
+    }
+    None
+}
+
+impl VmicLinkState {
+    fn queue_destroy_link(slot: &mut Option<pw::link::Link>, stale: &mut Vec<pw::link::Link>) {
+        if let Some(link) = slot.take() {
+            stale.push(link);
+        }
+    }
+
+    fn handle_global_remove(&mut self, id: u32) {
+        if self.feed_node_id == Some(id) {
+            self.feed_node_id = None;
+            self.feed_port_fl = None;
+            self.feed_port_fr = None;
+            Self::queue_destroy_link(&mut self.link_fl, &mut self.stale_links);
+            Self::queue_destroy_link(&mut self.link_fr, &mut self.stale_links);
+            self.next_retry = None;
+        } else if self.vmic_node_id == Some(id) {
+            self.vmic_node_id = None;
+            self.vmic_port_fl = None;
+            self.vmic_port_fr = None;
+            Self::queue_destroy_link(&mut self.link_fl, &mut self.stale_links);
+            Self::queue_destroy_link(&mut self.link_fr, &mut self.stale_links);
+            self.next_retry = None;
+        } else if self.feed_port_fl == Some(id) {
+            self.feed_port_fl = None;
+            Self::queue_destroy_link(&mut self.link_fl, &mut self.stale_links);
+            self.next_retry = None;
+        } else if self.feed_port_fr == Some(id) {
+            self.feed_port_fr = None;
+            Self::queue_destroy_link(&mut self.link_fr, &mut self.stale_links);
+            self.next_retry = None;
+        } else if self.vmic_port_fl == Some(id) {
+            self.vmic_port_fl = None;
+            Self::queue_destroy_link(&mut self.link_fl, &mut self.stale_links);
+            self.next_retry = None;
+        } else if self.vmic_port_fr == Some(id) {
+            self.vmic_port_fr = None;
+            Self::queue_destroy_link(&mut self.link_fr, &mut self.stale_links);
+            self.next_retry = None;
+        }
+    }
+
+    fn drain_stale_links(&mut self, core: &Core) {
+        for link in self.stale_links.drain(..) {
+            let id = link.upcast_ref().id();
+            eprintln!("[klipdeck-audio] destroying stale virtual mic link id={id}");
+            let _ = core.destroy_object(link);
+        }
+    }
+
+    fn try_create_links(&mut self, core: &Core) {
+        self.drain_stale_links(core);
+
+        let (Some(feed_node_id), Some(vmic_node_id)) = (self.feed_node_id, self.vmic_node_id) else {
+            return;
+        };
+        if self.link_fl.is_some() && self.link_fr.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(retry_at) = self.next_retry {
+            if now < retry_at {
+                return;
+            }
+        }
+
+        let mut failed = false;
+
+        if self.link_fl.is_none() {
+            if let (Some(out_port), Some(in_port)) = (self.feed_port_fl, self.vmic_port_fl) {
+                let props = properties! {
+                    *pw::keys::LINK_OUTPUT_NODE => feed_node_id.to_string(),
+                    *pw::keys::LINK_OUTPUT_PORT => out_port.to_string(),
+                    *pw::keys::LINK_INPUT_NODE => vmic_node_id.to_string(),
+                    *pw::keys::LINK_INPUT_PORT => in_port.to_string(),
+                    *pw::keys::OBJECT_LINGER => "false",
+                };
+                match core.create_object::<pw::link::Link>("link-factory", &props) {
+                    Ok(link) => {
+                        let link_id = link.upcast_ref().id();
+                        eprintln!(
+                            "[klipdeck-audio] linked {VMIC_FEED_NODE_NAME}:output_FL ({feed_node_id}:{out_port}) -> {VIRTUAL_MIC_NODE_NAME}:input_FL ({vmic_node_id}:{in_port}) link_id={link_id}"
+                        );
+                        self.link_fl = Some(link);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[klipdeck-audio] failed creating virtual mic FL link ({feed_node_id}:{out_port} -> {vmic_node_id}:{in_port}): {e}"
+                        );
+                        failed = true;
+                    }
+                }
+            }
+        }
+
+        if self.link_fr.is_none() {
+            if let (Some(out_port), Some(in_port)) = (self.feed_port_fr, self.vmic_port_fr) {
+                let props = properties! {
+                    *pw::keys::LINK_OUTPUT_NODE => feed_node_id.to_string(),
+                    *pw::keys::LINK_OUTPUT_PORT => out_port.to_string(),
+                    *pw::keys::LINK_INPUT_NODE => vmic_node_id.to_string(),
+                    *pw::keys::LINK_INPUT_PORT => in_port.to_string(),
+                    *pw::keys::OBJECT_LINGER => "false",
+                };
+                match core.create_object::<pw::link::Link>("link-factory", &props) {
+                    Ok(link) => {
+                        let link_id = link.upcast_ref().id();
+                        eprintln!(
+                            "[klipdeck-audio] linked {VMIC_FEED_NODE_NAME}:output_FR ({feed_node_id}:{out_port}) -> {VIRTUAL_MIC_NODE_NAME}:input_FR ({vmic_node_id}:{in_port}) link_id={link_id}"
+                        );
+                        self.link_fr = Some(link);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[klipdeck-audio] failed creating virtual mic FR link ({feed_node_id}:{out_port} -> {vmic_node_id}:{in_port}): {e}"
+                        );
+                        failed = true;
+                    }
+                }
+            }
+        }
+
+        self.next_retry = if failed {
+            Some(now + Duration::from_millis(LINK_RETRY_INTERVAL_MS))
+        } else {
+            None
+        };
+    }
+
+    fn destroy_all(&mut self, core: &Core) {
+        self.drain_stale_links(core);
+        if let Some(link) = self.link_fl.take() {
+            let link_id = link.upcast_ref().id();
+            eprintln!("[klipdeck-audio] destroying virtual mic FL link id={link_id}");
+            let _ = core.destroy_object(link);
+        }
+        if let Some(link) = self.link_fr.take() {
+            let link_id = link.upcast_ref().id();
+            eprintln!("[klipdeck-audio] destroying virtual mic FR link id={link_id}");
+            let _ = core.destroy_object(link);
+        }
+    }
+}
 
 /// I/O boundary asynchronous resampler converting arbitrary hardware/app sample rates and channel
 /// counts (`8/16 kHz` Bluetooth HFP mono, `44.1/96 kHz` interfaces, etc.) into locked 48 kHz
@@ -793,33 +1124,39 @@ fn enumerate_pipewire_devices(
     filter: DeviceDirectionFilter,
 ) -> Result<Vec<AudioDeviceInfo>, BackendError> {
     pw::init();
-    let mainloop = Rc::new(
-        MainLoopBox::new(None)
-            .map_err(|e| BackendError::DeviceUnavailable(format!("PipeWire MainLoop init: {e}")))?,
-    );
-    let context = ContextBox::new(mainloop.loop_(), None)
+    let mainloop = pw::main_loop::MainLoopRc::new(None)
+        .map_err(|e| BackendError::DeviceUnavailable(format!("PipeWire MainLoop init: {e}")))?;
+    let context = pw::context::ContextRc::new(&mainloop, None)
         .map_err(|e| BackendError::DeviceUnavailable(format!("PipeWire Context init: {e}")))?;
     let core = context
-        .connect(None)
+        .connect_rc(None)
         .map_err(|e| BackendError::DeviceUnavailable(format!("PipeWire daemon unavailable: {e}")))?;
     let registry = core
-        .get_registry()
+        .get_registry_rc()
         .map_err(|e| BackendError::DeviceUnavailable(format!("PipeWire registry failed: {e}")))?;
 
     let devices: Rc<RefCell<Vec<(i32, AudioDeviceInfo)>>> = Rc::new(RefCell::new(Vec::new()));
+    let default_active: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let default_configured: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let meta_proxies: Rc<RefCell<Vec<(pw::metadata::Metadata, pw::metadata::MetadataListener)>>> =
+        Rc::new(RefCell::new(Vec::new()));
     let done = Rc::new(Cell::new(false));
+    let pending_seq: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(core.sync(0).ok().map(|s| s.raw())));
 
-    let pending_seq = core
-        .sync(0)
-        .map_err(|e| BackendError::DeviceUnavailable(format!("PipeWire sync failed: {e}")))?;
+    if pending_seq.get().is_none() {
+        return Err(BackendError::DeviceUnavailable(
+            "PipeWire sync failed".to_string(),
+        ));
+    }
 
     let _core_listener = core
         .add_listener_local()
         .done({
             let done = Rc::clone(&done);
-            let ml = Rc::downgrade(&mainloop);
+            let pending_seq = Rc::clone(&pending_seq);
+            let ml = mainloop.downgrade();
             move |id, seq| {
-                if id == PW_ID_CORE && seq == pending_seq {
+                if id == PW_ID_CORE && pending_seq.get() == Some(seq.raw()) {
                     done.set(true);
                     if let Some(ml) = ml.upgrade() {
                         ml.quit();
@@ -829,7 +1166,7 @@ fn enumerate_pipewire_devices(
         })
         .error({
             let done = Rc::clone(&done);
-            let ml = Rc::downgrade(&mainloop);
+            let ml = mainloop.downgrade();
             move |id, _seq, _res, _msg| {
                 if id == PW_ID_CORE {
                     done.set(true);
@@ -841,17 +1178,64 @@ fn enumerate_pipewire_devices(
         })
         .register();
 
+    let (active_meta_key, configured_meta_key) = match filter {
+        DeviceDirectionFilter::Input => ("default.audio.source", "default.configured.audio.source"),
+        DeviceDirectionFilter::Output => ("default.audio.sink", "default.configured.audio.sink"),
+    };
+
     let _reg_listener = registry
         .add_listener_local()
         .global({
             let devices = Rc::clone(&devices);
+            let default_active = Rc::clone(&default_active);
+            let default_configured = Rc::clone(&default_configured);
+            let meta_proxies = Rc::clone(&meta_proxies);
+            let pending_seq = Rc::clone(&pending_seq);
+            let registry_weak = registry.downgrade();
+            let core_weak = core.downgrade();
             move |global| {
-                if global.type_ != ObjectType::Node {
-                    return;
-                }
                 let Some(props) = global.props else {
                     return;
                 };
+
+                if global.type_ == ObjectType::Metadata
+                    && props.get("metadata.name") == Some("default")
+                {
+                    if let (Some(reg), Some(c)) = (registry_weak.upgrade(), core_weak.upgrade()) {
+                        if let Ok(meta) = reg.bind::<pw::metadata::Metadata, _>(global) {
+                            let listener = meta
+                                .add_listener_local()
+                                .property({
+                                    let default_active = Rc::clone(&default_active);
+                                    let default_configured = Rc::clone(&default_configured);
+                                    move |_subject, key, _type, value| {
+                                        let Some(key) = key else {
+                                            return 0;
+                                        };
+                                        let parsed =
+                                            value.and_then(parse_metadata_default_node_name);
+                                        if key == active_meta_key {
+                                            *default_active.borrow_mut() = parsed;
+                                        } else if key == configured_meta_key {
+                                            *default_configured.borrow_mut() = parsed;
+                                        }
+                                        0
+                                    }
+                                })
+                                .register();
+                            meta_proxies.borrow_mut().push((meta, listener));
+                            // Bump sync sequence so metadata property callbacks drain before exit.
+                            if let Ok(seq) = c.sync(0) {
+                                pending_seq.set(Some(seq.raw()));
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                if global.type_ != ObjectType::Node {
+                    return;
+                }
                 let Some(media_class) = props.get(*pw::keys::MEDIA_CLASS) else {
                     return;
                 };
@@ -919,7 +1303,7 @@ fn enumerate_pipewire_devices(
 
     let timeout_timer = mainloop.loop_().add_timer({
         let done = Rc::clone(&done);
-        let ml = Rc::downgrade(&mainloop);
+        let ml = mainloop.downgrade();
         move |_| {
             done.set(true);
             if let Some(ml) = ml.upgrade() {
@@ -933,16 +1317,46 @@ fn enumerate_pipewire_devices(
         mainloop.run();
     }
 
-    let mut list = devices.borrow().clone();
-    list.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    drop(_reg_listener);
+    drop(meta_proxies);
 
-    let mut marked_default = false;
+    let meta_default_id = default_active
+        .borrow()
+        .clone()
+        .or_else(|| default_configured.borrow().clone());
+    if filter == DeviceDirectionFilter::Input {
+        if let Some(ref def_id) = meta_default_id {
+            eprintln!("[klipdeck-audio] PipeWire default.audio.source metadata='{def_id}'");
+        }
+    }
+
+    let mut list = devices.borrow().clone();
+    list.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| {
+                device_source_fallback_rank(&b.1.id, &b.1.name)
+                    .cmp(&device_source_fallback_rank(&a.1.id, &a.1.name))
+            })
+            .then_with(|| a.1.name.cmp(&b.1.name))
+    });
+
+    let mut matched_meta_default = false;
+    if let Some(ref def_id) = meta_default_id {
+        for (_, info) in list.iter_mut() {
+            if info.id == *def_id {
+                info.is_default = true;
+                matched_meta_default = true;
+                break;
+            }
+        }
+    }
+
     let out = list
         .into_iter()
         .map(|(_, mut info)| {
-            if !marked_default && !info.is_virtual {
+            if !matched_meta_default && !info.is_virtual {
                 info.is_default = true;
-                marked_default = true;
+                matched_meta_default = true;
             }
             info
         })
@@ -1170,6 +1584,8 @@ fn serialize_audio_format_pod(
 fn build_persistent_streams<'c>(
     core: &'c Core,
     config: &AudioBackendConfig,
+    resolved_mic_target: Option<&str>,
+    initial_mic_channels: usize,
     clipper_tap: Option<ClipperTap>,
     silent_zero_detector: &Arc<SilentZeroDetector>,
 ) -> Result<(PersistentStreams<'c>, HeapCons<f32>, HeapProd<f32>), (BackendError, Option<ClipperTap>)>
@@ -1226,12 +1642,16 @@ fn build_persistent_streams<'c>(
         core,
         node: Some(vmic_node),
     };
+    eprintln!(
+        "[klipdeck-audio] created virtual mic adapter '{VIRTUAL_MIC_NODE_NAME}' (desc='{vmic_desc}')"
+    );
     let _ = core.sync(0);
 
     // ------------------------------------------------------------------------
-    // 1b. Virtual Mic Playback Feed Stream (Direction::Output -> klipdeck_virtual_mic)
-    //     "node.dont-reconnect = true" guarantees this feed NEVER falls back to
-    //     the user's speakers if the virtual mic adapter is destroyed.
+    // 1b. Virtual Mic Playback Feed Stream (Direction::Output -> explicit link)
+    //     "node.autoconnect = false" and "node.dont-reconnect = true" guarantee
+    //     this feed links ONLY to klipdeck_virtual_mic via explicit link-factory
+    //     Link objects and NEVER falls back to the user's speakers.
     // ------------------------------------------------------------------------
     let latency_frac = "1024/48000";
     let node_rate = "1/48000";
@@ -1241,7 +1661,7 @@ fn build_persistent_streams<'c>(
         *pw::keys::MEDIA_ROLE => "Production",
         *pw::keys::NODE_NAME => VMIC_FEED_NODE_NAME,
         *pw::keys::NODE_DESCRIPTION => "KlipDeck Virtual Mic Feed",
-        "target.object" => VIRTUAL_MIC_NODE_NAME,
+        *pw::keys::NODE_AUTOCONNECT => "false",
         *pw::keys::NODE_DONT_RECONNECT => "true",
         *pw::keys::NODE_ALWAYS_PROCESS => "true",
         *pw::keys::NODE_PAUSE_ON_IDLE => "false",
@@ -1458,7 +1878,7 @@ fn build_persistent_streams<'c>(
     if let Err(e) = vmic_stream.connect(
         spa::utils::Direction::Output,
         None,
-        StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS | StreamFlags::RT_PROCESS,
+        StreamFlags::MAP_BUFFERS | StreamFlags::RT_PROCESS,
         &mut vmic_params,
     ) {
         drop(vmic_listener);
@@ -1468,6 +1888,9 @@ fn build_persistent_streams<'c>(
             recover_clipper.take(),
         ));
     }
+    eprintln!(
+        "[klipdeck-audio] connected virtual mic feed stream '{VMIC_FEED_NODE_NAME}' (48kHz F32LE FL/FR, explicit link mode)"
+    );
 
     // ------------------------------------------------------------------------
     // 2. Physical Mic Capture Stream (Direction::Input -> BoundaryResampler + PI Drift -> 48kHz mixer)
@@ -1481,8 +1904,8 @@ fn build_persistent_streams<'c>(
         *pw::keys::NODE_GROUP => PIPEWIRE_NODE_GROUP,
         *pw::keys::NODE_LATENCY => latency_frac,
     };
-    if let Some(ref input_id) = config.input_device_id {
-        mic_props.insert("target.object", input_id.as_str());
+    if let Some(input_id) = resolved_mic_target {
+        mic_props.insert("target.object", input_id);
     }
 
     let mic_stream = match StreamBox::new(core, MIC_CAPTURE_NODE_NAME, mic_props) {
@@ -1498,10 +1921,11 @@ fn build_persistent_streams<'c>(
         }
     };
 
+    let init_mic_ch = initial_mic_channels.max(1);
     let initial_mic_resampler = match BoundaryResampler::new(
         INTERNAL_SAMPLE_RATE_HZ,
         INTERNAL_SAMPLE_RATE_HZ,
-        usize::from(INTERNAL_CHANNELS),
+        init_mic_ch,
         1.005,
     ) {
         Ok(r) => r,
@@ -1526,7 +1950,7 @@ fn build_persistent_streams<'c>(
 
     let mic_swap_prod_param = Rc::clone(&mic_swap_prod);
     let mic_retire_cons_param = Rc::clone(&mic_retire_cons);
-    let mic_last_format = Cell::new((INTERNAL_SAMPLE_RATE_HZ, usize::from(INTERNAL_CHANNELS)));
+    let mic_last_format = Cell::new((INTERNAL_SAMPLE_RATE_HZ, init_mic_ch));
 
     let mic_listener = match mic_stream
         .add_local_listener_with_user_data(mic_user_data)
@@ -1552,6 +1976,10 @@ fn build_persistent_streams<'c>(
             }
             let new_rate = info.rate().max(1);
             let new_channels = (info.channels() as usize).max(1);
+            eprintln!(
+                "[klipdeck-audio] mic capture format negotiated: rate={new_rate}Hz, channels={new_channels}, format={:?}",
+                info.format()
+            );
             if (new_rate, new_channels) != mic_last_format.get() {
                 mic_last_format.set((new_rate, new_channels));
                 if let Ok(new_resampler) =
@@ -1584,7 +2012,12 @@ fn build_persistent_streams<'c>(
                 return;
             };
             let chunk_size = pw_data.chunk().size() as usize;
+            // Never count empty startup/unready buffers as digital microphone silence.
+            if chunk_size == 0 {
+                return;
+            }
             let chunk_offset = pw_data.chunk().offset() as usize;
+            let chunk_stride = pw_data.chunk().stride().max(0) as usize;
             let Some(raw_bytes) = pw_data.data() else {
                 return;
             };
@@ -1595,7 +2028,15 @@ fn build_persistent_streams<'c>(
 
             let src_ch = data.resampler.src_channels().max(1);
             let src_rate = data.resampler.src_rate().max(1);
-            let frame_bytes = src_ch * 4;
+            let sample_bytes = src_ch * 4;
+            let frame_bytes = if chunk_stride >= sample_bytes {
+                chunk_stride
+            } else {
+                sample_bytes
+            };
+            if valid_bytes.len() < frame_bytes {
+                return;
+            }
             let max_chunk_frames = (data.decode_scratch.len() / src_ch).max(1);
 
             let mut byte_pos = 0usize;
@@ -1611,9 +2052,20 @@ fn build_persistent_streams<'c>(
                     break;
                 };
 
-                for (chunk, dst) in slice_bytes.chunks_exact(4).zip(dst_floats.iter_mut()) {
-                    if let [b0, b1, b2, b3] = *chunk {
-                        *dst = f32::from_le_bytes([b0, b1, b2, b3]);
+                let mut out_idx = 0usize;
+                for frame_slice in slice_bytes.chunks_exact(frame_bytes) {
+                    for ch_idx in 0..src_ch {
+                        let off = ch_idx * 4;
+                        if let (Some(bytes4), Some(dst)) = (
+                            frame_slice.get(off..off + 4),
+                            dst_floats.get_mut(out_idx),
+                        ) {
+                            if let [b0, b1, b2, b3] = *bytes4 {
+                                let sample = f32::from_le_bytes([b0, b1, b2, b3]);
+                                *dst = if sample.is_finite() { sample } else { 0.0 };
+                            }
+                        }
+                        out_idx += 1;
                     }
                 }
 
@@ -2392,15 +2844,162 @@ fn run_pipewire_thread(
             };
             let clipper_tap = resources.clipper_tap.take();
 
+            let vmic_match_name = if config.virtual_mic_name.trim().is_empty() {
+                VMIC_NODE_NAME_FALLBACK.to_string()
+            } else {
+                config.virtual_mic_name.clone()
+            };
+
+            let inputs_snapshot = enumerate_pipewire_devices(DeviceDirectionFilter::Input)
+                .unwrap_or_default();
+            let (resolved_mic_target, initial_mic_channels) =
+                match select_real_physical_mic_target(&config, &inputs_snapshot) {
+                    Some((target_id, Some(info))) => {
+                        eprintln!(
+                            "[klipdeck-audio] selected physical mic source: '{}' (id='{}', {}ch, {}Hz)",
+                            info.name, info.id, info.channels, info.sample_rate_hz
+                        );
+                        (Some(target_id), usize::from(info.channels.max(1)))
+                    }
+                    Some((target_id, None)) => {
+                        eprintln!(
+                            "[klipdeck-audio] selected configured physical mic target id='{target_id}'"
+                        );
+                        (Some(target_id), usize::from(INTERNAL_CHANNELS))
+                    }
+                    None => {
+                        eprintln!(
+                            "[klipdeck-audio] no non-virtual hardware mic found during pre-scan; relying on PipeWire default"
+                        );
+                        (None, usize::from(INTERNAL_CHANNELS))
+                    }
+                };
+
+            let device_returned = Rc::new(Cell::new(false));
+            let sync_done = Rc::new(Cell::new(false));
+            let vmic_links = Rc::new(RefCell::new(VmicLinkState::default()));
+
+            // Register the Registry listener BEFORE creating vmic_node / vmic_stream so
+            // every node and port global for klipdeck_virtual_mic and
+            // klipdeck-virtual-mic-feed is captured reliably for explicit link-factory wiring.
+            let _reg_listener = registry.as_ref().map(|reg| {
+                reg.add_listener_local()
+                    .global({
+                        let sync_done = Rc::clone(&sync_done);
+                        let device_returned = Rc::clone(&device_returned);
+                        let vmic_links = Rc::clone(&vmic_links);
+                        let vmic_match_name = vmic_match_name.clone();
+                        move |global| {
+                            let Some(props) = global.props else {
+                                return;
+                            };
+
+                            if global.type_ == ObjectType::Node {
+                                if let Some(node_name) = props.get(*pw::keys::NODE_NAME) {
+                                    if node_name == VIRTUAL_MIC_NODE_NAME {
+                                        if let Ok(mut st) = vmic_links.try_borrow_mut() {
+                                            st.vmic_node_id = Some(global.id);
+                                        }
+                                        eprintln!(
+                                            "[klipdeck-audio] discovered node '{VIRTUAL_MIC_NODE_NAME}' id={}",
+                                            global.id
+                                        );
+                                        return;
+                                    }
+                                    if node_name == VMIC_FEED_NODE_NAME {
+                                        if let Ok(mut st) = vmic_links.try_borrow_mut() {
+                                            st.feed_node_id = Some(global.id);
+                                        }
+                                        eprintln!(
+                                            "[klipdeck-audio] discovered node '{VMIC_FEED_NODE_NAME}' id={}",
+                                            global.id
+                                        );
+                                        return;
+                                    }
+                                    if node_name == vmic_match_name
+                                        || node_name == MIC_CAPTURE_NODE_NAME
+                                        || node_name == MONITOR_OUT_NODE_NAME
+                                        || node_name == APP_CAPTURE_NODE_NAME
+                                    {
+                                        return;
+                                    }
+                                }
+                                if sync_done.get() {
+                                    if let Some(mc) = props.get(*pw::keys::MEDIA_CLASS) {
+                                        if mc.starts_with("Audio/Source")
+                                            || mc.starts_with("Audio/Sink")
+                                            || mc == "Audio/Duplex"
+                                        {
+                                            device_returned.set(true);
+                                        }
+                                    }
+                                }
+                            } else if global.type_ == ObjectType::Port {
+                                let Some(node_id) = props
+                                    .get(*pw::keys::NODE_ID)
+                                    .and_then(|s| s.parse::<u32>().ok())
+                                else {
+                                    return;
+                                };
+                                if let Ok(mut st) = vmic_links.try_borrow_mut() {
+                                    let dir = props.get(*pw::keys::PORT_DIRECTION);
+                                    let pname = props.get(*pw::keys::PORT_NAME);
+                                    let ach = props.get(*pw::keys::AUDIO_CHANNEL);
+                                    if let Some(slot) = classify_vmic_port(
+                                        st.feed_node_id,
+                                        st.vmic_node_id,
+                                        node_id,
+                                        dir,
+                                        pname,
+                                        ach,
+                                    ) {
+                                        match slot {
+                                            VmicPortSlot::FeedFl => {
+                                                st.feed_port_fl = Some(global.id);
+                                            }
+                                            VmicPortSlot::FeedFr => {
+                                                st.feed_port_fr = Some(global.id);
+                                            }
+                                            VmicPortSlot::VmicFl => {
+                                                st.vmic_port_fl = Some(global.id);
+                                            }
+                                            VmicPortSlot::VmicFr => {
+                                                st.vmic_port_fr = Some(global.id);
+                                            }
+                                        }
+                                        eprintln!(
+                                            "[klipdeck-audio] discovered port {slot:?} node={node_id} port_id={} name={:?} dir={:?}",
+                                            global.id, pname, dir
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    .global_remove({
+                        let vmic_links = Rc::clone(&vmic_links);
+                        move |id| {
+                            if let Ok(mut st) = vmic_links.try_borrow_mut() {
+                                st.handle_global_remove(id);
+                            }
+                        }
+                    })
+                    .register()
+            });
+
             let (persistent_streams, mic_cons, vmic_prod) = match build_persistent_streams(
                 &core,
                 &config,
+                resolved_mic_target.as_deref(),
+                initial_mic_channels,
                 clipper_tap,
                 &silent_zero_detector,
             ) {
                 Ok(v) => v,
                 Err((err, returned_clipper)) => {
                     eprintln!("[klipdeck-audio] PipeWire persistent streams failed: {err}");
+                    vmic_links.borrow_mut().destroy_all(&core);
+                    drop(_reg_listener);
                     resources.mixer = Some(mixer);
                     resources.clipper_tap = returned_clipper;
                     if let Some(tx) = startup_tx_opt.take() {
@@ -2431,12 +3030,7 @@ fn run_pipewire_thread(
                 Ok(mon) => {
                     watchdog.record_heartbeat();
                     eprintln!(
-                        "[klipdeck-audio] PipeWire active: monitor='{MONITOR_OUT_NODE_NAME}' (AUTOCONNECT 48kHz F32LE FL/FR), vmic='{}'",
-                        if config.virtual_mic_name.trim().is_empty() {
-                            VMIC_NODE_NAME_FALLBACK
-                        } else {
-                            config.virtual_mic_name.as_str()
-                        }
+                        "[klipdeck-audio] PipeWire active: monitor='{MONITOR_OUT_NODE_NAME}' (AUTOCONNECT 48kHz F32LE FL/FR), vmic='{VIRTUAL_MIC_NODE_NAME}' (desc='{vmic_match_name}')"
                     );
                     if let Some(tx) = startup_tx_opt.take() {
                         let _ = tx.send(Ok(()));
@@ -2445,6 +3039,8 @@ fn run_pipewire_thread(
                 }
                 Err((err, ret_mixer, ret_mic, ret_vmic)) => {
                     eprintln!("[klipdeck-audio] PipeWire monitor stream failed: {err}");
+                    vmic_links.borrow_mut().destroy_all(&core);
+                    drop(_reg_listener);
                     let c_ret = persistent_streams.teardown(&core);
                     resources.mixer = ret_mixer;
                     resources.clipper_tap = c_ret;
@@ -2470,8 +3066,6 @@ fn run_pipewire_thread(
             let mut fallback_mic_cons: Option<HeapCons<f32>> = None;
             let mut fallback_vmic_prod: Option<HeapProd<f32>> = None;
             let core_failed = Rc::new(Cell::new(false));
-            let device_returned = Rc::new(Cell::new(false));
-            let sync_done = Rc::new(Cell::new(false));
             let mut rebind_deadline: Option<Instant> =
                 Some(Instant::now() + Duration::from_millis(REBIND_GRACE_MS));
             let mut last_rebind_attempt = Instant::now();
@@ -2500,47 +3094,6 @@ fn run_pipewire_thread(
                 })
                 .register();
 
-            let vmic_match_name = if config.virtual_mic_name.trim().is_empty() {
-                VMIC_NODE_NAME_FALLBACK.to_string()
-            } else {
-                config.virtual_mic_name.clone()
-            };
-
-            let _reg_listener = registry.as_ref().map(|reg| {
-                reg.add_listener_local()
-                    .global({
-                        let sync_done = Rc::clone(&sync_done);
-                        let device_returned = Rc::clone(&device_returned);
-                        move |global| {
-                            if !sync_done.get() || global.type_ != ObjectType::Node {
-                                return;
-                            }
-                            if let Some(props) = global.props {
-                                if let Some(node_name) = props.get(*pw::keys::NODE_NAME) {
-                                    if node_name == VIRTUAL_MIC_NODE_NAME
-                                        || node_name == VMIC_FEED_NODE_NAME
-                                        || node_name == vmic_match_name
-                                        || node_name == MIC_CAPTURE_NODE_NAME
-                                        || node_name == MONITOR_OUT_NODE_NAME
-                                        || node_name == APP_CAPTURE_NODE_NAME
-                                    {
-                                        return;
-                                    }
-                                }
-                                if let Some(mc) = props.get(*pw::keys::MEDIA_CLASS) {
-                                    if mc.starts_with("Audio/Source")
-                                        || mc.starts_with("Audio/Sink")
-                                        || mc == "Audio/Duplex"
-                                    {
-                                        device_returned.set(true);
-                                    }
-                                }
-                            }
-                        }
-                    })
-                    .register()
-            });
-
             let shutdown_msg = Rc::new(Cell::new(false));
             let attached_rx = pw_rx.attach(mainloop.loop_(), {
                 let shutdown_msg = Rc::clone(&shutdown_msg);
@@ -2565,6 +3118,7 @@ fn run_pipewire_thread(
                     break;
                 }
 
+                vmic_links.borrow_mut().try_create_links(&core);
                 persistent_streams.drain_retired_resamplers();
                 if let Some(ref mon) = monitor_stream {
                     mon.drain_retired_resamplers();
@@ -2654,7 +3208,8 @@ fn run_pipewire_thread(
                 }
             }
 
-            // Tear down registry listener, monitor stream, and persistent streams cleanly before detaching pw_rx.
+            // Tear down explicit links, registry listener, monitor stream, and persistent streams cleanly before detaching pw_rx.
+            vmic_links.borrow_mut().destroy_all(&core);
             drop(_reg_listener);
             drop(_core_listener);
 
@@ -2857,5 +3412,169 @@ mod tests {
         r8k.process_interleaved(&tone_8k, |s| tap.push_interleaved(s));
         assert!(clipper.drain_tap() > 0);
         assert!(clipper.buffered_frames() > 4000);
+    }
+
+    #[test]
+    fn parse_metadata_default_node_name_handles_pipewire_json() {
+        assert_eq!(
+            parse_metadata_default_node_name(
+                r#"{"name":"alsa_input.usb-Apple__Inc._EarPods_CFQ9XT361T-00.mono-fallback"}"#
+            )
+            .as_deref(),
+            Some("alsa_input.usb-Apple__Inc._EarPods_CFQ9XT361T-00.mono-fallback")
+        );
+        assert_eq!(
+            parse_metadata_default_node_name(r#"{"name": "klipdeck_virtual_mic"}"#).as_deref(),
+            Some("klipdeck_virtual_mic")
+        );
+        assert_eq!(parse_metadata_default_node_name(r#"{"name":""}"#), None);
+        assert_eq!(parse_metadata_default_node_name(""), None);
+    }
+
+    #[test]
+    fn select_real_physical_mic_target_avoids_virtual_mic_and_picks_usb_mono_source() {
+        let pci_mic = AudioDeviceInfo {
+            id: "alsa_input.pci-0000_00_1f.3.analog-stereo".to_string(),
+            name: "Built-in Audio Analog Stereo".to_string(),
+            is_default: false,
+            is_virtual: false,
+            sample_rate_hz: 48_000,
+            channels: 2,
+        };
+        let earpods_mic = AudioDeviceInfo {
+            id: "alsa_input.usb-Apple__Inc._EarPods_CFQ9XT361T-00.mono-fallback".to_string(),
+            name: "EarPods Mono".to_string(),
+            is_default: true,
+            is_virtual: false,
+            sample_rate_hz: 48_000,
+            channels: 1,
+        };
+        let vmic = AudioDeviceInfo {
+            id: "klipdeck_virtual_mic".to_string(),
+            name: "KlipDeck Virtual Mic".to_string(),
+            is_default: false,
+            is_virtual: true,
+            sample_rate_hz: 48_000,
+            channels: 2,
+        };
+        let monitor = AudioDeviceInfo {
+            id: "alsa_output.pci.analog-stereo.monitor".to_string(),
+            name: "Monitor of Built-in Audio Analog Stereo".to_string(),
+            is_default: false,
+            is_virtual: false,
+            sample_rate_hz: 48_000,
+            channels: 2,
+        };
+
+        // 1. Internal PCI listed before USB EarPods, but EarPods is the active PipeWire default.
+        let inputs_default_usb = vec![
+            pci_mic.clone(),
+            vmic.clone(),
+            monitor.clone(),
+            earpods_mic.clone(),
+        ];
+        let cfg = AudioBackendConfig::default();
+        let (target_id, info) =
+            select_real_physical_mic_target(&cfg, &inputs_default_usb).expect("USB mic selected");
+        assert_eq!(target_id, earpods_mic.id);
+        assert_eq!(info.expect("device info").channels, 1);
+
+        // 2. klipdeck_virtual_mic is system default; fallback ranks USB EarPods over internal PCI.
+        let inputs_default_vmic = vec![
+            AudioDeviceInfo {
+                is_default: true,
+                ..vmic.clone()
+            },
+            pci_mic.clone(),
+            monitor.clone(),
+            AudioDeviceInfo {
+                is_default: false,
+                ..earpods_mic.clone()
+            },
+        ];
+        let (fallback_id, fallback_info) =
+            select_real_physical_mic_target(&cfg, &inputs_default_vmic)
+                .expect("USB fallback selected over PCI");
+        assert_eq!(fallback_id, earpods_mic.id);
+        assert_eq!(fallback_info.expect("device info").channels, 1);
+
+        // 3. Explicitly pointing at klipdeck_virtual_mic is rejected to prevent self-capture loops.
+        let cfg_self = AudioBackendConfig {
+            input_device_id: Some("klipdeck_virtual_mic".to_string()),
+            ..AudioBackendConfig::default()
+        };
+        let (self_fallback_id, _) =
+            select_real_physical_mic_target(&cfg_self, &inputs_default_vmic)
+                .expect("safe fallback selected");
+        assert_eq!(self_fallback_id, earpods_mic.id);
+
+        // 4. When internal PCI is genuinely the active system default, respect the user's choice.
+        let inputs_default_pci = vec![
+            AudioDeviceInfo {
+                is_default: true,
+                ..pci_mic.clone()
+            },
+            AudioDeviceInfo {
+                is_default: false,
+                ..earpods_mic.clone()
+            },
+        ];
+        let (pci_id, _) =
+            select_real_physical_mic_target(&cfg, &inputs_default_pci).expect("default PCI kept");
+        assert_eq!(pci_id, pci_mic.id);
+    }
+
+    #[test]
+    fn classify_vmic_port_matches_feed_outputs_and_adapter_inputs_strictly() {
+        assert_eq!(
+            classify_vmic_port(Some(10), Some(20), 10, Some("out"), Some("output_FL"), Some("FL")),
+            Some(VmicPortSlot::FeedFl)
+        );
+        assert_eq!(
+            classify_vmic_port(Some(10), Some(20), 10, Some("out"), Some("output_FR"), Some("FR")),
+            Some(VmicPortSlot::FeedFr)
+        );
+        assert_eq!(
+            classify_vmic_port(Some(10), Some(20), 20, Some("in"), Some("input_FL"), Some("FL")),
+            Some(VmicPortSlot::VmicFl)
+        );
+        assert_eq!(
+            classify_vmic_port(Some(10), Some(20), 20, Some("in"), Some("input_FR"), Some("FR")),
+            Some(VmicPortSlot::VmicFr)
+        );
+        // Reject wrong direction (never match monitor/capture ports).
+        assert_eq!(
+            classify_vmic_port(Some(10), Some(20), 20, Some("out"), Some("capture_FL"), Some("FL")),
+            None
+        );
+        assert_eq!(
+            classify_vmic_port(Some(10), Some(20), 10, Some("in"), Some("input_FL"), Some("FL")),
+            None
+        );
+    }
+
+    #[test]
+    fn mono_48khz_mic_resampler_duplicates_to_stereo_and_clears_silent_zero_detector() {
+        let detector = SilentZeroDetector::new(SILENT_ZERO_FRAMES_THRESHOLD);
+        let mut mono_resampler =
+            BoundaryResampler::new(INTERNAL_SAMPLE_RATE_HZ, INTERNAL_SAMPLE_RATE_HZ, 1, 1.05)
+                .expect("48k mono resampler");
+
+        let silence = vec![0.0_f32; 480];
+        for _ in 0..60 {
+            mono_resampler.process_interleaved(&silence, |s| detector.observe_stereo_block(s));
+        }
+        assert!(detector.is_detected());
+
+        let mut captured = Vec::new();
+        let active_mono = vec![0.25_f32; 480];
+        mono_resampler.process_interleaved(&active_mono, |s| {
+            detector.observe_stereo_block(s);
+            captured.extend_from_slice(s);
+        });
+        assert!(!detector.is_detected());
+        assert!(!captured.is_empty());
+        assert!(captured.chunks_exact(2).all(|pair| (pair[0] - pair[1]).abs() < 1e-4));
+        assert!(captured.iter().any(|&v| v.abs() > 0.05));
     }
 }
